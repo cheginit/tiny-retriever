@@ -39,6 +39,7 @@ from aiohttp import (
     ClientSession,
     ClientSSLError,
     ClientTimeout,
+    ServerFingerprintMismatch,
     TCPConnector,
 )
 from multidict import MultiDict
@@ -110,7 +111,7 @@ def _is_transient(exc: Exception) -> bool:
     """Check if a failure is likely temporary, so trying again later may work."""
     if isinstance(exc, ClientResponseError):
         return exc.status >= 500
-    if isinstance(exc, ClientSSLError):
+    if isinstance(exc, (ClientSSLError, ServerFingerprintMismatch)):
         return False
     return isinstance(exc, (ClientConnectionError, ClientPayloadError, asyncio.TimeoutError))
 

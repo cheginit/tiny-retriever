@@ -10,11 +10,11 @@ import threading
 import time
 
 import pytest
-from aiohttp import web
+from aiohttp import ServerFingerprintMismatch, web
 
 from tiny_retriever import check_downloads, download, fetch
 from tiny_retriever.exceptions import ServiceError
-from tiny_retriever.tiny_retriever import _get_loop_handler
+from tiny_retriever.tiny_retriever import _get_loop_handler, _host_slots, _with_retries
 
 
 @pytest.fixture(autouse=True)
@@ -229,3 +229,16 @@ class TestPermanentErrors:
             fetch(server.url("ok").replace("http:", "https:"), "text", retries=3)
         assert "try again later" not in str(err.value)
         assert backoffs == []
+
+    def test_certificate_fingerprint_mismatch_is_not_called_temporary(self, backoffs):
+        calls = []
+
+        async def mismatch():
+            calls.append(1)
+            raise ServerFingerprintMismatch(b"a" * 32, b"b" * 32, "127.0.0.1", 443)
+
+        url = "https://127.0.0.1/f"
+        with pytest.raises(ServiceError) as err:
+            asyncio.run(_with_retries(mismatch, url, _host_slots(4), 3, 1, raise_status=True))
+        assert "try again later" not in str(err.value)
+        assert (calls, backoffs) == ([1], [])
