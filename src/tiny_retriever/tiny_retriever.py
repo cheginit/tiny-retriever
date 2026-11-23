@@ -216,7 +216,9 @@ async def _get_filesize_once(
 def _new_part(filepath: Path) -> Path:
     """Create an empty file next to ``filepath`` for one attempt to stream into."""
     while True:
-        part = filepath.with_name(f"{filepath.name}.{secrets.token_hex(4)}.part")
+        # Trimmed so the temporary name fits a 255-byte name limit.
+        stem = filepath.name.encode()[:240].decode(errors="ignore")
+        part = filepath.with_name(f"{stem}.{secrets.token_hex(4)}.part")
         try:
             # Mode 0o666 leaves the permissions of a new file to the umask, as open() does.
             os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
@@ -273,9 +275,10 @@ async def _stream_file_once(
                 msg = f"Downloaded file size does not match expected size ({written} != {remote_size})"
                 raise ValueError(msg)
             with _local_file_ops():
-                # The replaced file's permissions carry over, so a private file stays private.
+                # The replaced file's permissions carry over, so a private file stays private;
+                # setuid, setgid, and sticky bits do not, since the new file has a new owner.
                 with contextlib.suppress(FileNotFoundError):
-                    part.chmod((await aiofiles.os.stat(filepath)).st_mode & 0o7777)
+                    part.chmod((await aiofiles.os.stat(filepath)).st_mode & 0o777)
                 await aiofiles.os.replace(part, filepath)
         finally:
             # Synchronous, so a second cancellation cannot skip it.

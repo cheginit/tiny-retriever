@@ -231,6 +231,24 @@ class TestTemporaryFiles:
         assert (new.stat().st_mode & 0o777, private.stat().st_mode & 0o777) == (0o640, 0o600)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_replacing_a_setuid_file_drops_the_special_bits(server, tmp_path):
+    server.handlers["ok"] = _ok
+    target = tmp_path / "tool"
+    target.write_bytes(b"stale")
+    target.chmod(0o4755)
+    download(server.url("ok"), target)
+    assert target.stat().st_mode & 0o7777 == 0o755
+
+
+def test_download_to_a_long_file_name(server, tmp_path):
+    server.handlers["ok"] = _ok
+    target = tmp_path / ("x" * 245)
+    download(server.url("ok"), target)
+    assert target.read_bytes() == b"ok"
+    assert list(tmp_path.iterdir()) == [target]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="needs signal.pthread_kill")
 def test_ctrl_c_cancels_the_download(server, tmp_path, monkeypatch):
     part_open, release = threading.Event(), threading.Event()
