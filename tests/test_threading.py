@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import signal
 import sys
+import threading
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tiny_retriever.tiny_retriever import _AsyncLoopThread
+from tiny_retriever.tiny_retriever import _AsyncLoopThread, _run_in_event_loop
 
 
 def test_singleton_behavior():
@@ -116,6 +118,51 @@ def test_stop_and_restart():
     future = asyncio.run_coroutine_threadsafe(async_task(), instance2.loop)
     result = future.result(timeout=1)
     assert result == "success"
+
+
+def test_stop_lets_pending_tasks_clean_up():
+    instance = _AsyncLoopThread.get_instance()
+    started, cleaned = threading.Event(), threading.Event()
+
+    async def work():
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        finally:
+            await asyncio.sleep(0)
+            cleaned.set()
+
+    asyncio.run_coroutine_threadsafe(work(), instance.loop)
+    assert started.wait(2)
+    instance.stop()
+    assert cleaned.is_set()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs signal.pthread_kill")
+def test_interrupted_caller_waits_for_the_cleanup():
+    started, cleaned = threading.Event(), threading.Event()
+
+    async def work():
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        finally:
+            # Cleanup that needs the loop for a while, as closing a session does.
+            await asyncio.sleep(0.1)
+            cleaned.set()
+
+    def interrupt(main):
+        if started.wait(2):
+            signal.pthread_kill(main, signal.SIGINT)
+
+    sender = threading.Thread(target=interrupt, args=(threading.get_ident(),))
+    sender.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _run_in_event_loop(work())
+    finally:
+        sender.join()
+    assert cleaned.is_set()
 
 
 def test_windows_loop_leaves_the_global_policy_alone(monkeypatch):

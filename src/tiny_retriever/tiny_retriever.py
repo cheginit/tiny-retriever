@@ -341,6 +341,12 @@ class _AsyncLoopThread(Thread):
         try:
             self.loop.run_forever()
         finally:
+            # Let whatever is still running clean up before the loop closes, as asyncio.run does.
+            tasks = asyncio.all_tasks(self.loop)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                self.loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
             self.loop.run_until_complete(self.loop.shutdown_asyncgens())
             self.loop.close()
             self._running.clear()
@@ -360,13 +366,23 @@ def _get_loop_handler() -> _AsyncLoopThread:
 def _run_in_event_loop(coro: Coroutine[Any, Any, T]) -> T:
     """Run a coroutine in the dedicated asyncio event loop.
 
-    If the caller is interrupted, such as by Ctrl-C, the coroutine is cancelled.
+    If the caller is interrupted, such as by Ctrl-C, the coroutine is cancelled
+    and gets up to 5 s to clean up, such as removing its temporary files.
     """
-    future = asyncio.run_coroutine_threadsafe(coro, _get_loop_handler().loop)
+    finished = Event()
+
+    async def run() -> T:
+        try:
+            return await coro
+        finally:
+            finished.set()
+
+    future = asyncio.run_coroutine_threadsafe(run(), _get_loop_handler().loop)
     try:
         return future.result()
     except BaseException:
         future.cancel()
+        finished.wait(5)
         raise
 
 
