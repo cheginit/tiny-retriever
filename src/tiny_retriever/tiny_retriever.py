@@ -71,8 +71,6 @@ if TYPE_CHECKING:
 
 __all__ = ["check_downloads", "download", "fetch", "unique_filename"]
 
-# Maximum number of overall concurrent requests
-MAX_CONCURRENT_CALLS = int(os.getenv("MAX_CONCURRENT_CALLS", "10"))
 CHUNK_SIZE = 1024 * 1024  # Default chunk size (1 MB)
 MAX_HOSTS = 4  # Maximum connections to a single host (rate-limited service)
 TIMEOUT = 2 * 60  # Per-request timeout for in seconds (2 minutes)
@@ -99,6 +97,8 @@ def _env_setting(name: str, default: float, *, minimum: float, integer: bool = F
 # caller can try again later.
 MAX_RETRIES = int(_env_setting("MAX_RETRIES", 3, minimum=1, integer=True))
 BACKOFF_FACTOR = _env_setting("BACKOFF_FACTOR", 0.5, minimum=0)
+# Maximum number of concurrent requests in one call of fetch, download, or check_downloads
+MAX_CONCURRENT_CALLS = int(_env_setting("MAX_CONCURRENT_CALLS", 10, minimum=1, integer=True))
 
 
 # Local file errors (OSError) are left out, so they raise as they are.

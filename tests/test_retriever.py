@@ -687,7 +687,11 @@ def _settings_in_clean_env(**env_vars):
     import subprocess
     import sys
 
-    env = {k: v for k, v in os.environ.items() if k not in ("MAX_RETRIES", "BACKOFF_FACTOR")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("MAX_RETRIES", "BACKOFF_FACTOR", "MAX_CONCURRENT_CALLS")
+    }
     code = "import tiny_retriever.tiny_retriever as t; print(t.MAX_RETRIES, t.BACKOFF_FACTOR)"
     return subprocess.run(
         [sys.executable, "-c", code],
@@ -781,6 +785,8 @@ class TestRetryWindow:
             ("BACKOFF_FACTOR", "-1"),
             ("BACKOFF_FACTOR", "nan"),
             ("BACKOFF_FACTOR", "inf"),
+            ("MAX_CONCURRENT_CALLS", "many"),
+            ("MAX_CONCURRENT_CALLS", "0"),
         ],
     )
     def test_unusable_env_settings_name_the_variable(self, name, value):
