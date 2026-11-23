@@ -334,7 +334,7 @@ async def _filesize_session(
     ssl: bool | SSLContext,
     retries: int,
 ) -> list[int]:
-    """Get remote file sizes concurrently, with -1 where unknown."""
+    """Get remote file sizes concurrently, with -1 where the server gives no size."""
     client_timeout = ClientTimeout(
         total=timeout,  # total timeout
         connect=60,  # 60 seconds to establish connection
@@ -350,7 +350,7 @@ async def _filesize_session(
                     slots,
                     retries,
                     timeout,
-                    raise_status=False,
+                    raise_status=True,
                 )
                 for url in urls
             )
@@ -511,6 +511,8 @@ def check_downloads(
         If ``urls`` and ``file_paths`` are not lists of the same size.
     InputValueError
         If ``retries`` is less than 1.
+    ServiceError
+        If a remote size cannot be fetched, so the files cannot be checked.
     """
     _check_retries(retries)
     file_paths = [file_paths] if isinstance(file_paths, (str, Path)) else list(file_paths)

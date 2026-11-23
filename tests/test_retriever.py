@@ -488,15 +488,23 @@ class TestCheckDownloadsRetry:
             result = check_downloads("http://example.com/f", fp, retries=2)
             assert result == {}
 
-    def test_returns_negative_after_retries_exhausted(self):
+    def test_raises_after_retries_exhausted(self):
         with aioresponses() as m, tempfile.TemporaryDirectory() as tmp:
             fp = Path(tmp) / "file.bin"
             fp.write_bytes(b"data")
             m.get("http://example.com/f", status=500)
             m.get("http://example.com/f", status=500)
-            # All retries fail so remote size is -1 (unknown), file treated as valid
-            result = check_downloads("http://example.com/f", fp, retries=2)
-            assert result == {}
+            with pytest.raises(ServiceError, match="try again later"):
+                check_downloads("http://example.com/f", fp, retries=2)
+
+    def test_raises_on_permanent_error(self, tmp_path):
+        fp = tmp_path / "file.bin"
+        fp.write_bytes(b"data")
+        with aioresponses() as m:
+            m.get("http://example.com/f", status=404)
+            with pytest.raises(ServiceError) as err:
+                check_downloads("http://example.com/f", fp)
+        assert "try again later" not in str(err.value)
 
 
 class TestCheckDownloads:

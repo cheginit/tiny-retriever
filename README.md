@@ -117,6 +117,9 @@ else:
     print("All files are valid!")
 ```
 
+`check_downloads` raises `ServiceError` when it cannot get a remote size, and skips a
+file whose server sends no `Content-Length`.
+
 ### Generate Unique Filenames
 
 ```python
