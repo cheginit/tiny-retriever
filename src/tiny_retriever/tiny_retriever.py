@@ -609,7 +609,7 @@ def unique_filename(
     ----------
     url : str
         The URL for the request.
-    params : dict, multidict.MultiDict, optional
+    params : dict, multidict.MultiDict, or iterable of (key, value) pairs, optional
         Query parameters for the request, default is ``None``. They are
         added to any query ``url`` already has, as in the request itself.
     data : dict, str, optional
@@ -627,19 +627,24 @@ def unique_filename(
     """
     url_obj = URL(url)
 
-    if params is not None and not isinstance(params, (dict, MultiDict)):
-        msg = "params"
-        raise InputTypeError(msg, "dict or multidict.MultiDict.")
-
     if not isinstance(data, (dict, str, type(None))):  # pyright: ignore[reportUnnecessaryIsInstance]
         msg = "data"
         raise InputTypeError(msg, "dict or str.")
 
-    if params:
-        # Appended to the URL's own query, as aiohttp does for a request.
-        query = MultiDict(url_obj.query)
-        query.extend(MultiDict(params))  # pyright: ignore[reportUnknownArgumentType]
-        url_obj = url_obj.with_query(query)
+    if params is not None:
+        try:
+            extra = MultiDict(params)
+            if extra:
+                # Appended to the URL's own query, as aiohttp does for a request.
+                query = MultiDict(url_obj.query)
+                query.extend(extra)
+                url_obj = url_obj.with_query(query)
+        except (TypeError, ValueError) as ex:
+            msg = "params"
+            valid = (
+                "dict or multidict.MultiDict, or (key, value) pairs, of str, int, or float values"
+            )
+            raise InputTypeError(msg, valid) from ex
     params_str = str(url_obj.query or "")
 
     if isinstance(data, dict):

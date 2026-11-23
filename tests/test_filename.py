@@ -65,7 +65,7 @@ def test_generate_filename_with_invalid_params():
     invalid_params = ["invalid", "list"]
     with pytest.raises(InputTypeError) as excinfo:
         unique_filename(url, params=invalid_params)
-    assert "dict or multidict.MultiDict." in str(excinfo.value)
+    assert "dict or multidict.MultiDict" in str(excinfo.value)
 
 
 def test_generate_filename_with_invalid_data():
@@ -125,3 +125,15 @@ def test_generate_filename_adds_params_to_url_query():
     name = unique_filename(f"{url}?x=1", params={"a": "1"})
     assert name != unique_filename(f"{url}?x=2", params={"a": "1"})
     assert name == unique_filename(f"{url}?x=1&a=1")
+
+
+def test_generate_filename_with_param_pairs():
+    """Params may be (key, value) pairs, as the signature allows."""
+    url = "https://example.com/api"
+    assert unique_filename(url, params=[("a", "1")]) == unique_filename(url, params={"a": "1"})
+
+
+@pytest.mark.parametrize("params", [{"flag": True}, {"key": None}, "a=1", 5])
+def test_generate_filename_with_unusable_params(params):
+    with pytest.raises(InputTypeError, match="params"):
+        unique_filename("https://example.com/api", params=params)
