@@ -163,7 +163,11 @@ async def _check_status(response: ClientResponse) -> None:
     if response.ok:
         return
     message = response.reason or ""
-    excerpt = (await response.content.read(_EXCERPT_BYTES)).decode(errors="replace").strip()
+    try:
+        excerpt = (await response.content.read(_EXCERPT_BYTES)).decode(errors="replace").strip()
+    except (ClientError, asyncio.TimeoutError):
+        # The status is known, so a body that fails to arrive only loses the excerpt.
+        excerpt = ""
     if excerpt:
         message += f": {excerpt}"
     raise ClientResponseError(
