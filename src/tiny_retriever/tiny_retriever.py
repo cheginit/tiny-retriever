@@ -11,6 +11,7 @@ import logging
 import math
 import os
 import random
+import sys
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from functools import partial
@@ -253,7 +254,10 @@ class _AsyncLoopThread(Thread):
 
     def __init__(self) -> None:
         super().__init__(daemon=True)
-        self.loop = asyncio.new_event_loop()
+        # A selector loop on Windows, made here so the process-wide policy stays as it is.
+        self.loop = (
+            asyncio.SelectorEventLoop() if sys.platform == "win32" else asyncio.new_event_loop()
+        )
         self._running = Event()
 
     @classmethod

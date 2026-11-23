@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
+import sys
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -133,6 +136,22 @@ def test_stop_and_restart():
     future = asyncio.run_coroutine_threadsafe(async_task(), instance2.loop)
     result = future.result(timeout=1)
     assert result == "success"
+
+
+def test_windows_loop_leaves_the_global_policy_alone(monkeypatch):
+    """The selector loop comes without the policy call that 3.14 deprecates."""
+    import tiny_retriever
+
+    monkeypatch.setattr(asyncio, "WindowsSelectorEventLoopPolicy", object, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        importlib.reload(tiny_retriever)
+        loop = _AsyncLoopThread().loop
+    try:
+        assert isinstance(loop, asyncio.SelectorEventLoop)
+    finally:
+        loop.close()
 
 
 @pytest.fixture(autouse=True)
