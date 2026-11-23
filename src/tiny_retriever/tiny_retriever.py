@@ -236,7 +236,8 @@ async def _stream_file_once(
         part = _new_part(filepath)
         try:
             written = 0
-            async with aiofiles.open(part, "wb") as file:
+            # No O_CREAT, so an open that outlives its cancellation cannot recreate the file.
+            async with aiofiles.open(part, "r+b") as file:
                 async for chunk in response.content.iter_chunked(chunk_size):
                     await file.write(chunk)
                     written += len(chunk)

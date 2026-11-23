@@ -191,6 +191,31 @@ class TestTemporaryFiles:
         assert stray.read_bytes() == b"unrelated"
         assert sorted(tmp_path.iterdir()) == [fp, stray]
 
+    def test_open_cancelled_in_its_thread_leaves_no_file(self, server, tmp_path, monkeypatch):
+        entered, gate, done = threading.Event(), threading.Event(), threading.Event()
+        real_open = aiofiles.threadpool.sync_open
+
+        def gated_open(file, *args, **kwargs):
+            entered.set()
+            gate.wait(2)
+            try:
+                return real_open(file, *args, **kwargs)
+            finally:
+                done.set()
+
+        async def missing(request):
+            await asyncio.to_thread(entered.wait, 2)
+            return web.Response(status=404)
+
+        server.handlers.update(ok=_ok, missing=missing)
+        monkeypatch.setattr(aiofiles.threadpool, "sync_open", gated_open)
+        # The 404 cancels the other download while its open waits at the gate.
+        with pytest.raises(ServiceError, match="404"):
+            download([server.url("ok"), server.url("missing")], [tmp_path / "a", tmp_path / "b"])
+        gate.set()
+        assert done.wait(2)
+        assert list(tmp_path.iterdir()) == []
+
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
     def test_new_files_follow_the_umask_and_replaced_files_keep_their_mode(self, server, tmp_path):
         server.handlers["ok"] = _ok
