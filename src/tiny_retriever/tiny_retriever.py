@@ -414,7 +414,7 @@ async def _download_session(
                     timeout,
                     raise_status,
                 )
-                for url, filepath in zip(urls, files, strict=False)
+                for url, filepath in zip(urls, files, strict=True)
             )
         )
 
@@ -560,7 +560,7 @@ def check_downloads(
     )
     return {
         fp: remote
-        for (_, fp), remote in zip(existing, remote_sizes, strict=False)
+        for (_, fp), remote in zip(existing, remote_sizes, strict=True)
         if remote >= 0 and fp.stat().st_size != remote
     }
 
@@ -684,7 +684,7 @@ async def _batch_request(
                     timeout,
                     raise_status,
                 )
-                for url, kwargs in zip(urls, kwargs_list, strict=False)
+                for url, kwargs in zip(urls, kwargs_list, strict=True)
             )
         )
 
@@ -707,6 +707,9 @@ def _check_url_kwargs(
     if request_kwargs is None:
         kwargs_list = None
     elif isinstance(request_kwargs, dict) and all(isinstance(k, str) for k in request_kwargs):
+        if len(url_list) != 1:
+            msg = "request_kwargs"
+            raise InputTypeError(msg, "list of dict, one per URL, when urls has several URLs")
         kwargs_list = cast("list[dict[str, Any]]", [request_kwargs])
     elif isinstance(request_kwargs, Iterable) and all(isinstance(k, dict) for k in request_kwargs):  # pyright: ignore[reportUnnecessaryIsInstance]
         kwargs_list = cast("list[dict[str, Any]]", list(request_kwargs))  # pyright: ignore[reportUnknownArgumentType]
@@ -754,7 +757,8 @@ def fetch(
         HTTP method to use, by default ``get``.
     request_kwargs : dict, list of dict, optional
         Keyword argument(s) for (each) request, by default ``None``.
-        If provided, must be the same length as ``urls``.
+        A dict applies to a single URL; for several URLs, pass a list of
+        dicts of the same length as ``urls``.
     limit_per_host : int, optional
         Maximum number of concurrent connections per host, by default 4
     timeout : int, optional

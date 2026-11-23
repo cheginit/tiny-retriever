@@ -33,6 +33,15 @@ class TestInputValidation:
                 request_kwargs=[{"params": {"a": "1"}}],
             )
 
+    def test_fetch_one_kwargs_dict_for_several_urls(self):
+        with aioresponses() as m, pytest.raises(InputTypeError, match="one per URL"):
+            m.get("http://example.com/1?a=1", body="first")
+            fetch(
+                ["http://example.com/1", "http://example.com/2"],
+                "text",
+                request_kwargs={"params": {"a": "1"}},
+            )
+
     def test_fetch_request_kwargs_not_dict(self):
         with pytest.raises(InputTypeError, match="list of dict"):
             fetch(["http://example.com/1"], "text", request_kwargs=["invalid"])
