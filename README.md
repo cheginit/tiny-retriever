@@ -87,8 +87,10 @@ paths = [Path("downloads", p) for p in paths]
 terry.download(urls, paths)
 ```
 
-Each file streams to `<name>.part` and replaces the target only once complete, so a
-failed download leaves an existing file unchanged.
+Each attempt streams to its own temporary `<name>.<random>.part` file, which replaces
+the target only once complete and keeps an existing target's permissions. A failed
+download leaves an existing file unchanged, and concurrent downloads to one path each
+publish a whole body.
 
 ### Fetching Data
 

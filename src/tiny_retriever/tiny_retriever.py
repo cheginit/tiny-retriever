@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -11,6 +12,7 @@ import logging
 import math
 import os
 import random
+import secrets
 import sys
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -190,6 +192,18 @@ async def _get_filesize_once(
         return int(response.headers.get("Content-Length", -1))
 
 
+def _new_part(filepath: Path) -> Path:
+    """Create an empty file next to ``filepath`` for one attempt to stream into."""
+    while True:
+        part = filepath.with_name(f"{filepath.name}.{secrets.token_hex(4)}.part")
+        try:
+            # Mode 0o666 leaves the permissions of a new file to the umask, as open() does.
+            os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+        except FileExistsError:
+            continue
+        return part
+
+
 async def _stream_file_once(
     session: ClientSession,
     url: StrOrURL,
@@ -207,8 +221,9 @@ async def _stream_file_once(
       does not depend on filesystem flush timing.
     - When ``Content-Length`` is absent the download is accepted as-is
       because no server-side reference is available.
-    - The body streams to ``<name>.part``, which replaces ``filepath`` only
-      once complete, so a failed attempt leaves an existing file as it was.
+    - The body streams to a temporary file of this attempt alone, which
+      replaces ``filepath`` only once complete, so a failed attempt leaves
+      an existing file as it was and concurrent attempts never mix.
     """
     async with session.get(url, timeout=timeout, headers=_IDENTITY) as response:
         await _check_status(response)
@@ -218,7 +233,7 @@ async def _stream_file_once(
             if stat.st_size == remote_size:
                 return
 
-        part = filepath.with_name(f"{filepath.name}.part")
+        part = _new_part(filepath)
         try:
             written = 0
             async with aiofiles.open(part, "wb") as file:
@@ -228,6 +243,9 @@ async def _stream_file_once(
             if remote_size > 0 and written != remote_size:
                 msg = f"Downloaded file size does not match expected size ({written} != {remote_size})"
                 raise ValueError(msg)
+            # The replaced file's permissions carry over, so a private file stays private.
+            with contextlib.suppress(FileNotFoundError):
+                part.chmod((await aiofiles.os.stat(filepath)).st_mode & 0o7777)
             await aiofiles.os.replace(part, filepath)
         finally:
             # Synchronous, so a second cancellation cannot skip it.
@@ -478,8 +496,11 @@ def download(
 ) -> None:
     """Download multiple files concurrently by streaming their content to disk.
 
-    Each file streams to ``<name>.part`` next to it and replaces the target
-    only once complete, so a failed download leaves an existing file unchanged.
+    Each attempt streams to its own temporary ``<name>.<random>.part`` file
+    next to the target, which replaces the target only once complete and
+    keeps an existing target's permissions. A failed download leaves an
+    existing file unchanged, and concurrent downloads to one path each
+    publish a whole body, the last one to finish winning.
 
     Parameters
     ----------

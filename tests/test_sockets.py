@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import os
 import signal
 import sys
 import threading
 import time
 
+import aiofiles.threadpool
 import pytest
 from aiohttp import ServerFingerprintMismatch, web
 
@@ -159,6 +161,49 @@ class TestCompression:
         download(server.url("csv"), fp)
         assert fp.read_bytes() == csv
         assert check_downloads(server.url("csv"), fp) == {}
+
+
+class TestTemporaryFiles:
+    def test_concurrent_downloads_to_one_path_publish_whole_bodies(
+        self, server, tmp_path, monkeypatch
+    ):
+        both_open = threading.Barrier(2, timeout=2)
+        real_open = aiofiles.threadpool.sync_open
+
+        def open_together(file, *args, **kwargs):
+            if str(file).endswith(".part"):
+                both_open.wait()
+            return real_open(file, *args, **kwargs)
+
+        async def a(request):
+            return web.Response(body=b"a" * 8)
+
+        async def b(request):
+            return web.Response(body=b"b" * 8)
+
+        server.handlers.update(a=a, b=b)
+        monkeypatch.setattr(aiofiles.threadpool, "sync_open", open_together)
+        fp = tmp_path / "out.bin"
+        stray = tmp_path / "out.bin.part"
+        stray.write_bytes(b"unrelated")
+        download([server.url("a"), server.url("b")], [fp, fp])
+        assert fp.read_bytes() in (b"a" * 8, b"b" * 8)
+        assert stray.read_bytes() == b"unrelated"
+        assert sorted(tmp_path.iterdir()) == [fp, stray]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+    def test_new_files_follow_the_umask_and_replaced_files_keep_their_mode(self, server, tmp_path):
+        server.handlers["ok"] = _ok
+        new, private = tmp_path / "new.bin", tmp_path / "private.bin"
+        private.write_bytes(b"stale")
+        private.chmod(0o600)
+        umask = os.umask(0o027)
+        try:
+            download([server.url("ok")] * 2, [new, private])
+        finally:
+            os.umask(umask)
+        assert private.read_bytes() == b"ok"
+        assert (new.stat().st_mode & 0o777, private.stat().st_mode & 0o777) == (0o640, 0o600)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs signal.pthread_kill")
