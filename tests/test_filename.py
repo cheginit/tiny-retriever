@@ -117,3 +117,11 @@ def test_generate_filename_with_edge_case_inputs():
         unique_filename(url, params=params, data=data, prefix=prefix, file_extension=suffix)
         == f"{expected_hash}"
     )
+
+
+def test_generate_filename_adds_params_to_url_query():
+    """Params add to the URL's own query, so distinct requests get distinct names."""
+    url = "https://example.com/api"
+    name = unique_filename(f"{url}?x=1", params={"a": "1"})
+    assert name != unique_filename(f"{url}?x=2", params={"a": "1"})
+    assert name == unique_filename(f"{url}?x=1&a=1")

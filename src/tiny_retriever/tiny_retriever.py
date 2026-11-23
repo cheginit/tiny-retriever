@@ -580,7 +580,8 @@ def unique_filename(
     url : str
         The URL for the request.
     params : dict, multidict.MultiDict, optional
-        Query parameters for the request, default is ``None``.
+        Query parameters for the request, default is ``None``. They are
+        added to any query ``url`` already has, as in the request itself.
     data : dict, str, optional
         Data or JSON to include in the hash, default is ``None``.
     prefix : str, optional
@@ -605,8 +606,10 @@ def unique_filename(
         raise InputTypeError(msg, "dict or str.")
 
     if params:
-        params_obj = MultiDict(params)  # pyright: ignore[reportUnknownArgumentType]
-        url_obj = url_obj.with_query(params_obj)
+        # Appended to the URL's own query, as aiohttp does for a request.
+        query = MultiDict(url_obj.query)
+        query.extend(MultiDict(params))  # pyright: ignore[reportUnknownArgumentType]
+        url_obj = url_obj.with_query(query)
     params_str = str(url_obj.query or "")
 
     if isinstance(data, dict):
