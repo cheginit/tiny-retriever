@@ -1,4 +1,3 @@
-# fetch_overloads.py
 from typing import overload, Literal, TYPE_CHECKING, TypeVar, Any
 from collections.abc import Iterable
 
@@ -85,7 +84,7 @@ def fetch(
     ssl: bool | SSLContext = ...,
     raise_status: Literal[False],
     retries: int = ...,
-) -> dict[str, Any] | None: ...
+) -> Any: ...
 
 @overload
 def fetch(
@@ -99,7 +98,7 @@ def fetch(
     ssl: bool | SSLContext = ...,
     raise_status: Literal[True] = True,
     retries: int = ...,
-) -> dict[str, Any]: ...
+) -> Any: ...
 
 @overload
 def fetch(
@@ -169,7 +168,7 @@ def fetch(
     ssl: bool | SSLContext = ...,
     raise_status: Literal[False],
     retries: int = ...,
-) -> list[dict[str, Any] | None]: ...
+) -> list[Any]: ...
 
 @overload
 def fetch(
@@ -183,7 +182,7 @@ def fetch(
     ssl: bool | SSLContext = ...,
     raise_status: Literal[True] = True,
     retries: int = ...,
-) -> list[dict[str, Any]]: ...
+) -> list[Any]: ...
 
 @overload
 def fetch(

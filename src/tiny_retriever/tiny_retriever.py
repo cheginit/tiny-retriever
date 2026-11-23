@@ -784,18 +784,7 @@ def fetch(
     ssl: bool | SSLContext = True,
     raise_status: bool = True,
     retries: int = MAX_RETRIES,
-) -> (
-    str
-    | None
-    | bytes
-    | dict[str, Any]
-    | list[str]
-    | list[str | None]
-    | list[bytes]
-    | list[bytes | None]
-    | list[dict[str, Any]]
-    | list[dict[str, Any] | None]
-):
+) -> Any:  # The stub's overloads give the type for each return_type.
     """Fetch data from multiple URLs asynchronously.
 
     Parameters
@@ -830,8 +819,8 @@ def fetch(
 
     Returns
     -------
-    list of str, list of bytes, or list of dicts
-        The response data from the requests
+    str, bytes, any JSON value, or a list of them
+        The response data from the requests, a list when ``urls`` is a list.
 
     Raises
     ------
