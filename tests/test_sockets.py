@@ -121,6 +121,17 @@ class TestQueuing:
         urls = [server.url("slow")] * 16
         assert fetch(urls, "text", limit_per_host=2, timeout=0.5) == ["ok"] * 16
 
+    def test_zero_limit_per_host_means_no_limit(self, server):
+        server.handlers["ok"] = _ok
+        result = []
+        caller = threading.Thread(
+            target=lambda: result.append(fetch(server.url("ok"), "text", limit_per_host=0)),
+            daemon=True,
+        )
+        caller.start()
+        caller.join(2)
+        assert result == ["ok"]
+
 
 class TestCompression:
     def test_compressible_file_downloads_and_checks(self, server, tmp_path):

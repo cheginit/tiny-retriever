@@ -195,7 +195,7 @@ TinyRetriever can be configured through environment variables and function param
 - Default chunk size for downloads: 1 MB
 - Default timeout: 2 minutes for a fetch request, and 10 minutes for a download to
     connect or to receive its next chunk of data
-- Default connections per host: 4
+- Default connections per host: 4, and `limit_per_host=0` sets no per-host limit
 
 The environment variables are read once, when `tiny_retriever` is first imported. A
 request that still fails with a transient error (5xx, timeout, connection) raises

@@ -335,8 +335,12 @@ async def _gather(aws: Iterable[Awaitable[T]]) -> list[T]:
 
 
 def _host_slots(limit_per_host: int) -> defaultdict[str | None, asyncio.Semaphore]:
-    """Create one semaphore per host, each allowing ``limit_per_host`` requests at a time."""
-    return defaultdict(partial(asyncio.Semaphore, limit_per_host))
+    """Create one semaphore per host, each allowing ``limit_per_host`` requests at a time.
+
+    A limit of 0 means no per-host limit, as in aiohttp, so each host gets
+    the session's total of ``MAX_CONCURRENT_CALLS``.
+    """
+    return defaultdict(partial(asyncio.Semaphore, limit_per_host or MAX_CONCURRENT_CALLS))
 
 
 async def _with_retries(
@@ -476,7 +480,8 @@ def download(
     chunk_size : int, optional
         Size of the chunks to download, by default 1 MB.
     limit_per_host : int, optional
-        Maximum number of concurrent connections per host, by default 4.
+        Maximum number of concurrent connections per host, by default 4, or 0 for
+        no per-host limit.
     timeout : float, optional
         Seconds to wait for a connection or for the next chunk of data, by
         default 10 minutes. A download that keeps receiving data has no
@@ -552,7 +557,8 @@ def check_downloads(
     file_paths : pathlib.Path, str, or list of those
         Local paths to the downloaded files.
     limit_per_host : int, optional
-        Maximum number of concurrent connections per host, by default 4.
+        Maximum number of concurrent connections per host, by default 4, or 0 for
+        no per-host limit.
     timeout : float, optional
         Request timeout in seconds, counted once the request gets one of its
         host's ``limit_per_host`` slots, by default 10 minutes.
@@ -801,7 +807,8 @@ def fetch(
         ``aiohttp.ClientSession.request`` except ``method``, ``url``, and
         ``timeout``, which ``fetch`` sets itself.
     limit_per_host : int, optional
-        Maximum number of concurrent connections per host, by default 4
+        Maximum number of concurrent connections per host, by default 4, or 0 for
+        no per-host limit.
     timeout : int, optional
         Request timeout in seconds, counted once the request gets one of its
         host's ``limit_per_host`` slots, by default 2 minutes.
