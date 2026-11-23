@@ -11,6 +11,7 @@ import math
 import os
 import random
 from collections.abc import Iterable, Sequence
+from functools import partial
 from inspect import signature
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -52,7 +53,7 @@ def _json_serialize(obj: Any) -> str:
 
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine
     from ssl import SSLContext
 
     from aiohttp import ClientResponse
@@ -134,14 +135,6 @@ def _check_retries(retries: int) -> None:
     if retries < 1:
         msg = f"retries ({retries})"
         raise InputValueError(msg, ["an integer >= 1"])
-
-
-async def _try_once(coro: Coroutine[Any, Any, T]) -> tuple[T, None] | tuple[None, Exception]:
-    """Execute a coroutine once, returning ``(result, None)`` on success or ``(None, exc)`` on handled failure."""
-    try:
-        return await coro, None
-    except _HANDLED_EXCEPTIONS as ex:
-        return None, ex
 
 
 async def _get_filesize_once(
@@ -278,22 +271,42 @@ def _run_in_event_loop(coro: Coroutine[Any, Any, T]) -> T:
     return asyncio.run_coroutine_threadsafe(coro, handler.loop).result()
 
 
-async def _get_filesize(
-    session: ClientSession,
+async def _with_retries(
+    attempt: Callable[[], Awaitable[T]],
     url: StrOrURL,
-    timeout: ClientTimeout,
     retries: int,
-) -> int:
-    """Get remote file size with retries."""
-    for attempt in range(retries):
-        result, error = await _try_once(_get_filesize_once(session, url, timeout))
-        if error is None:
-            return result  # type: ignore[return-value]
-        if attempt < retries - 1 and _is_retryable(error):
-            await _backoff_sleep(attempt)
+    raise_status: bool,
+) -> T | None:
+    """Run ``attempt`` up to ``retries`` times while it fails transiently.
+
+    The last failure raises ``ServiceError``, or returns ``None`` when
+    ``raise_status`` is False.
+    """
+    for n in range(retries):
+        try:
+            return await attempt()
+        except _HANDLED_EXCEPTIONS as ex:
+            error = ex
+        if n < retries - 1 and _is_retryable(error):
+            await _backoff_sleep(n)
             continue
-        return -1
-    return -1
+        if raise_status:
+            raise _service_error(error, url, retries) from error
+        return None
+    return None
+
+
+def _client_session(limit_per_host: int, ssl: bool | SSLContext) -> ClientSession:
+    """Create a session for one batch of requests."""
+    connector = TCPConnector(limit_per_host=limit_per_host, limit=MAX_CONCURRENT_CALLS, ssl=ssl)
+    return ClientSession(
+        connector=connector,
+        loop=_get_loop_handler().loop,
+        json_serialize=_json_serialize,
+        trust_env=True,
+        raise_for_status=True,
+        fallback_charset_resolver=lambda r, _: r.charset or "latin1",
+    )
 
 
 async def _filesize_session(
@@ -303,51 +316,25 @@ async def _filesize_session(
     ssl: bool | SSLContext,
     retries: int,
 ) -> list[int]:
-    """Download files concurrently."""
+    """Get remote file sizes concurrently, with -1 where unknown."""
     client_timeout = ClientTimeout(
         total=timeout,  # total timeout
         connect=60,  # 60 seconds to establish connection
         sock_read=300,  # 5 minutes for socket read timeout
     )
-    connector = TCPConnector(
-        limit_per_host=limit_per_host,
-        ssl=ssl,
-        limit=MAX_CONCURRENT_CALLS,
-    )
-    async with ClientSession(
-        connector=connector,
-        loop=_get_loop_handler().loop,
-        json_serialize=_json_serialize,
-        trust_env=True,
-        raise_for_status=True,
-    ) as session:
-        tasks = [
-            asyncio.create_task(_get_filesize(session, url, client_timeout, retries))
-            for url in urls
-        ]
-        return await asyncio.gather(*tasks)
-
-
-async def _stream_file(
-    session: ClientSession,
-    url: StrOrURL,
-    filepath: Path,
-    chunk_size: int,
-    raise_status: bool,
-    timeout: ClientTimeout,
-    retries: int,
-) -> None:
-    """Stream the response to a file with retries."""
-    for attempt in range(retries):
-        _, error = await _try_once(_stream_file_once(session, url, filepath, chunk_size, timeout))
-        if error is None:
-            return
-        if attempt < retries - 1 and _is_retryable(error):
-            await _backoff_sleep(attempt)
-            continue
-        if raise_status:
-            raise _service_error(error, url, retries) from error
-        return
+    async with _client_session(limit_per_host, ssl) as session:
+        sizes = await asyncio.gather(
+            *(
+                _with_retries(
+                    partial(_get_filesize_once, session, url, client_timeout),
+                    url,
+                    retries,
+                    raise_status=False,
+                )
+                for url in urls
+            )
+        )
+    return [-1 if size is None else size for size in sizes]
 
 
 async def _download_session(
@@ -366,27 +353,18 @@ async def _download_session(
         connect=60,  # 60 seconds to establish connection
         sock_read=300,  # 5 minutes for socket read timeout
     )
-    connector = TCPConnector(
-        limit_per_host=limit_per_host,
-        ssl=ssl,
-        limit=MAX_CONCURRENT_CALLS,
-    )
-    async with ClientSession(
-        connector=connector,
-        loop=_get_loop_handler().loop,
-        json_serialize=_json_serialize,
-        trust_env=True,
-        raise_for_status=True,
-    ) as session:
-        tasks = [
-            asyncio.create_task(
-                _stream_file(
-                    session, url, filepath, chunk_size, raise_status, client_timeout, retries
+    async with _client_session(limit_per_host, ssl) as session:
+        await asyncio.gather(
+            *(
+                _with_retries(
+                    partial(_stream_file_once, session, url, filepath, chunk_size, client_timeout),
+                    url,
+                    retries,
+                    raise_status,
                 )
+                for url, filepath in zip(urls, files, strict=False)
             )
-            for url, filepath in zip(urls, files, strict=False)
-        ]
-        await asyncio.gather(*tasks)
+        )
 
 
 def download(
@@ -584,32 +562,6 @@ def unique_filename(
     return f"{prefix_part}{hash_digest}{file_extension}"
 
 
-async def _make_request(
-    session: ClientSession,
-    method: RequestMethod,
-    url: StrOrURL,
-    response_handler: _ResponseHandler,
-    raise_status: bool,
-    timeout: float,
-    retries: int,
-    **kwargs: Any,
-) -> ResponseT | None:
-    """Make a single HTTP request with retries."""
-    for attempt in range(retries):
-        result, error = await _try_once(  # pyright: ignore[reportUnknownVariableType]
-            _make_request_once(session, method, url, response_handler, timeout, **kwargs)  # pyright: ignore[reportUnknownArgumentType]
-        )
-        if error is None:
-            return result  # pyright: ignore[reportUnknownVariableType]
-        if attempt < retries - 1 and _is_retryable(error):
-            await _backoff_sleep(attempt)
-            continue
-        if raise_status:
-            raise _service_error(error, url, retries) from error
-        return None
-    return None
-
-
 @overload
 async def _batch_request(
     urls: list[StrOrURL],
@@ -650,41 +602,28 @@ async def _batch_request(
     retries: int = MAX_RETRIES,
 ) -> list[ResponseT] | list[ResponseT | None]:
     """Execute multiple HTTP requests in parallel."""
-    connector = TCPConnector(limit_per_host=limit_per_host, limit=MAX_CONCURRENT_CALLS, ssl=ssl)
-    async with ClientSession(
-        connector=connector,
-        loop=_get_loop_handler().loop,
-        json_serialize=_json_serialize,
-        trust_env=True,
-        raise_for_status=True,
-        fallback_charset_resolver=lambda r, _: r.charset or "latin1",
-    ) as session:
-        if request_kwargs is None:
-            tasks = [
-                asyncio.create_task(
-                    _make_request(
-                        session, method, url, response_handler, raise_status, timeout, retries
-                    )
-                )
-                for url in urls
-            ]
-        else:
-            tasks = [
-                asyncio.create_task(
-                    _make_request(
+    no_kwargs: dict[str, Any] = {}
+    kwargs_list = [no_kwargs] * len(urls) if request_kwargs is None else request_kwargs
+    async with _client_session(limit_per_host, ssl) as session:
+        return await asyncio.gather(  # pyright: ignore[reportReturnType]
+            *(
+                _with_retries(
+                    partial(
+                        _make_request_once,
                         session,
                         method,
                         url,
                         response_handler,
-                        raise_status,
                         timeout,
-                        retries,
                         **kwargs,
-                    )
+                    ),
+                    url,
+                    retries,
+                    raise_status,
                 )
-                for url, kwargs in zip(urls, request_kwargs, strict=False)
-            ]
-        return await asyncio.gather(*tasks)  # pyright: ignore[reportReturnType]
+                for url, kwargs in zip(urls, kwargs_list, strict=False)
+            )
+        )
 
 
 def _check_url_kwargs(
