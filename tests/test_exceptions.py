@@ -50,6 +50,23 @@ class TestInputValidation:
         with pytest.raises(InputValueError, match="invalid"):
             fetch(["http://example.com/1"], "text", request_kwargs=[{"invalid": "value"}])
 
+    @pytest.mark.parametrize("key", ["timeout", "method", "str_or_url", "self"])
+    def test_fetch_request_kwargs_set_by_fetch(self, key):
+        with aioresponses() as m, pytest.raises(InputValueError, match=key):
+            m.get("http://example.com/1", body="ok")
+            fetch("http://example.com/1", "text", request_kwargs={key: "x"})
+
+    def test_fetch_request_kwargs_generator(self):
+        with aioresponses() as m:
+            m.get("http://example.com/1?a=1", body="r1")
+            m.get("http://example.com/2?b=2", body="r2")
+            result = fetch(
+                ["http://example.com/1", "http://example.com/2"],
+                "text",
+                request_kwargs=({"params": p} for p in ({"a": "1"}, {"b": "2"})),
+            )
+        assert result == ["r1", "r2"]
+
     def test_download_length_mismatch(self):
         with pytest.raises(InputTypeError, match="lists of the same size"):
             download(["http://example.com/1", "http://example.com/2"], ["file1.txt"])

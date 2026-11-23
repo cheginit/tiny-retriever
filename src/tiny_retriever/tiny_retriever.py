@@ -744,14 +744,19 @@ def _check_url_kwargs(
             msg = "request_kwargs"
             raise InputTypeError(msg, "list of dict, one per URL, when urls has several URLs")
         kwargs_list = cast("list[dict[str, Any]]", [request_kwargs])
-    elif isinstance(request_kwargs, Iterable) and all(isinstance(k, dict) for k in request_kwargs):  # pyright: ignore[reportUnnecessaryIsInstance]
-        kwargs_list = cast("list[dict[str, Any]]", list(request_kwargs))  # pyright: ignore[reportUnknownArgumentType]
+    else:
+        items: list[Any] | None = (
+            list(request_kwargs)  # pyright: ignore[reportUnknownArgumentType]
+            if isinstance(request_kwargs, Iterable)  # pyright: ignore[reportUnnecessaryIsInstance]
+            else None
+        )
+        if items is None or not all(isinstance(k, dict) for k in items):
+            msg = "request_kwargs"
+            raise InputTypeError(msg, "list of dict, dict, or None")
+        kwargs_list = cast("list[dict[str, Any]]", items)
         if len(kwargs_list) != len(url_list):
             msg = "request_kwargs"
             raise InputTypeError(msg, "list of the same length as urls")
-    else:
-        msg = "request_kwargs"
-        raise InputTypeError(msg, "list of dict, dict, or None")
     return url_list, kwargs_list
 
 
@@ -791,7 +796,9 @@ def fetch(
     request_kwargs : dict, list of dict, optional
         Keyword argument(s) for (each) request, by default ``None``.
         A dict applies to a single URL; for several URLs, pass a list of
-        dicts of the same length as ``urls``.
+        dicts of the same length as ``urls``. Keys are those of
+        ``aiohttp.ClientSession.request`` except ``method``, ``url``, and
+        ``timeout``, which ``fetch`` sets itself.
     limit_per_host : int, optional
         Maximum number of concurrent connections per host, by default 4
     timeout : int, optional
@@ -844,12 +851,13 @@ def fetch(
     url_list, kwargs_list = _check_url_kwargs(urls, request_kwargs)
 
     if kwargs_list is not None:
-        # Check if the request kwargs are valid
-        valid_kwds = signature(ClientSession._request)  # pyright: ignore[reportPrivateUsage]
-        not_found = [p for kwds in kwargs_list for p in kwds if p not in valid_kwds.parameters]
+        # fetch sets the method, URL, and timeout of each request itself.
+        params = signature(ClientSession._request).parameters  # pyright: ignore[reportPrivateUsage]
+        valid_kwds = [p for p in params if p not in ("self", "method", "str_or_url", "timeout")]
+        not_found = [p for kwds in kwargs_list for p in kwds if p not in valid_kwds]
         if not_found:
             invalids = f"request_kwds ({', '.join(not_found)})"
-            raise InputValueError(invalids, list(valid_kwds.parameters))
+            raise InputValueError(invalids, valid_kwds)
 
     if raise_status:
         resp: list[Any] = _run_in_event_loop(
