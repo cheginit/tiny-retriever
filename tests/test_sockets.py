@@ -96,6 +96,21 @@ class TestTimeouts:
         assert server.hits["hang"] == 1
 
 
+def test_download_that_keeps_arriving_is_not_cut_off(server, tmp_path):
+    async def trickle(request):
+        resp = web.StreamResponse(headers={"Content-Length": "6"})
+        await resp.prepare(request)
+        for _ in range(6):
+            await resp.write(b"x")
+            await asyncio.sleep(0.1)
+        return resp
+
+    server.handlers["trickle"] = trickle
+    fp = tmp_path / "out.bin"
+    download(server.url("trickle"), fp, timeout=0.4)
+    assert fp.read_bytes() == b"xxxxxx"
+
+
 class TestQueuing:
     def test_timeout_starts_once_a_host_slot_is_free(self, server):
         async def slow(request):

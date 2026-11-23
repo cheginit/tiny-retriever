@@ -192,7 +192,8 @@ TinyRetriever can be configured through environment variables and function param
 - `MAX_RETRIES`: Attempts per request for transient errors (default: 3)
 - `BACKOFF_FACTOR`: Seconds before the first retry, doubling up to 30 (default: 0.5)
 - Default chunk size for downloads: 1 MB
-- Default timeout: 2 minutes for fetch, 10 minutes for download
+- Default timeout: 2 minutes for a fetch request, and 10 minutes for a download to
+    connect or to receive its next chunk of data
 - Default connections per host: 4
 
 The environment variables are read once, when `tiny_retriever` is first imported. A

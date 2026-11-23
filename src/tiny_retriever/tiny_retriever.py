@@ -133,7 +133,10 @@ async def _backoff_sleep(
 
 def _service_error(error: Exception, url: StrOrURL, attempts: int, timeout: float) -> ServiceError:
     """Wrap a request's final error, saying so when the failure is transient."""
-    msg = str(error) or f"Timed out after {timeout:g} s"
+    if isinstance(error, asyncio.TimeoutError):
+        msg = f"Timed out after {timeout:g} s" + (f" ({error})" if str(error) else "")
+    else:
+        msg = str(error)
     if _is_transient(error):
         failed = "1 attempt" if attempts == 1 else f"{attempts} attempts"
         msg += f"\nThe service has a temporary problem ({failed} failed); try again later."
@@ -427,11 +430,8 @@ async def _download_session(
     retries: int,
 ) -> None:
     """Download files concurrently."""
-    client_timeout = ClientTimeout(
-        total=timeout,  # total timeout
-        connect=60,  # 60 seconds to establish connection
-        sock_read=300,  # 5 minutes for socket read timeout
-    )
+    # No overall limit, so a large file that keeps arriving takes as long as it needs.
+    client_timeout = ClientTimeout(connect=timeout, sock_read=timeout)
     slots = _host_slots(limit_per_host)
     async with _client_session(limit_per_host, ssl) as session:
         await _gather(
@@ -475,9 +475,10 @@ def download(
         Size of the chunks to download, by default 1 MB.
     limit_per_host : int, optional
         Maximum number of concurrent connections per host, by default 4.
-    timeout : int, optional
-        Request timeout in seconds, counted once the request gets one of its
-        host's ``limit_per_host`` slots, by default 10 minutes.
+    timeout : float, optional
+        Seconds to wait for a connection or for the next chunk of data, by
+        default 10 minutes. A download that keeps receiving data has no
+        overall time limit.
     ssl : bool or ssl.SSLContext, optional
         SSL configuration for the requests, by default True.
     raise_status : bool, optional
