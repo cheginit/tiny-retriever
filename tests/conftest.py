@@ -11,6 +11,11 @@ from aiohttp import web
 class LocalServer:
     """An aiohttp server on 127.0.0.1, in its own thread, that routes ``/<name>`` to ``handlers[name]``."""
 
+    async def _dispatch(self, request):
+        name = request.match_info["name"]
+        self.hits[name] += 1
+        return await self.handlers[name](request)
+
     def __init__(self) -> None:
         self.handlers = {}
         self.hits = Counter()
@@ -24,11 +29,6 @@ class LocalServer:
         self.port = self.runner.addresses[0][1]
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
-
-    async def _dispatch(self, request):
-        name = request.match_info["name"]
-        self.hits[name] += 1
-        return await self.handlers[name](request)
 
     def url(self, name):
         return f"http://127.0.0.1:{self.port}/{name}"
