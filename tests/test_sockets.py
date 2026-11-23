@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 
+import aiofiles.os
 import aiofiles.threadpool
 import pytest
 from aiohttp import ServerFingerprintMismatch, web
@@ -304,6 +305,24 @@ class TestPermanentErrors:
             download(server.url("ok"), tmp_path / "out.bin", retries=3)
         assert server.hits["ok"] == 1
         assert backoffs == []
+
+    @pytest.mark.parametrize(
+        "error",
+        [TimeoutError(errno.ETIMEDOUT, "Operation timed out"), ValueError("embedded null byte")],
+    )
+    def test_local_file_errors_are_not_service_errors(
+        self, server, tmp_path, monkeypatch, backoffs, error
+    ):
+        async def failing_replace(*_args, **_kwargs):
+            raise error
+
+        server.handlers["ok"] = _ok
+        monkeypatch.setattr(aiofiles.os, "replace", failing_replace)
+        with pytest.raises(type(error)) as raised:
+            download(server.url("ok"), tmp_path / "out.bin", raise_status=False, retries=3)
+        assert raised.value is error
+        assert (server.hits["ok"], backoffs) == (1, [])
+        assert list(tmp_path.iterdir()) == []
 
     def test_tls_failure_is_not_called_temporary(self, server, backoffs):
         server.handlers["ok"] = _ok

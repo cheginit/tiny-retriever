@@ -63,7 +63,7 @@ def _json_serialize(obj: Any) -> str:
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Iterator
     from ssl import SSLContext
 
     from aiohttp import ClientResponse
@@ -105,8 +105,25 @@ BACKOFF_FACTOR = _env_setting("BACKOFF_FACTOR", 0.5, minimum=0)
 MAX_CONCURRENT_CALLS = int(_env_setting("MAX_CONCURRENT_CALLS", 10, minimum=1, integer=True))
 
 
-# Local file errors (OSError) are left out, so they raise as they are.
+# Errors of a request. Local file errors, marked by _local_file_ops, raise as they are.
 _HANDLED_EXCEPTIONS = (ClientError, asyncio.TimeoutError, ValueError)
+
+
+class _LocalFileError(Exception):
+    """Carry an error of a local file operation past the request error handling."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+@contextlib.contextmanager
+def _local_file_ops() -> Iterator[None]:
+    """Mark the errors raised inside as local, such as a TimeoutError of a network drive."""
+    try:
+        yield
+    except Exception as ex:
+        raise _LocalFileError(ex) from ex
 
 
 def _is_transient(exc: Exception) -> bool:
@@ -228,29 +245,38 @@ async def _stream_file_once(
     async with session.get(url, timeout=timeout, headers=_IDENTITY) as response:
         await _check_status(response)
         remote_size = int(response.headers.get("Content-Length", -1))
-        if remote_size > 0 and await aiofiles.ospath.exists(filepath):
-            stat = await aiofiles.os.stat(filepath)
-            if stat.st_size == remote_size:
-                return
+        with _local_file_ops():
+            if remote_size > 0 and await aiofiles.ospath.exists(filepath):
+                stat = await aiofiles.os.stat(filepath)
+                if stat.st_size == remote_size:
+                    return
+            part = _new_part(filepath)
 
-        part = _new_part(filepath)
         try:
             written = 0
-            # No O_CREAT, so an open that outlives its cancellation cannot recreate the file.
-            async with aiofiles.open(part, "r+b") as file:
+            with _local_file_ops():
+                # No O_CREAT, so an open that outlives its cancellation cannot recreate the file.
+                file = await aiofiles.open(part, "r+b")
+            try:
                 async for chunk in response.content.iter_chunked(chunk_size):
-                    await file.write(chunk)
+                    with _local_file_ops():
+                        await file.write(chunk)
                     written += len(chunk)
+            finally:
+                with _local_file_ops():
+                    await file.close()
             if remote_size > 0 and written != remote_size:
                 msg = f"Downloaded file size does not match expected size ({written} != {remote_size})"
                 raise ValueError(msg)
-            # The replaced file's permissions carry over, so a private file stays private.
-            with contextlib.suppress(FileNotFoundError):
-                part.chmod((await aiofiles.os.stat(filepath)).st_mode & 0o7777)
-            await aiofiles.os.replace(part, filepath)
+            with _local_file_ops():
+                # The replaced file's permissions carry over, so a private file stays private.
+                with contextlib.suppress(FileNotFoundError):
+                    part.chmod((await aiofiles.os.stat(filepath)).st_mode & 0o7777)
+                await aiofiles.os.replace(part, filepath)
         finally:
             # Synchronous, so a second cancellation cannot skip it.
-            part.unlink(missing_ok=True)
+            with _local_file_ops():
+                part.unlink(missing_ok=True)
 
 
 class _ResponseHandler(Protocol):
@@ -386,6 +412,8 @@ async def _with_retries(
         try:
             async with slots[URL(url).host]:
                 return await attempt()
+        except _LocalFileError as ex:
+            raise ex.error from None
         except _HANDLED_EXCEPTIONS as ex:
             error = ex
         if n < retries - 1 and _is_retryable(error):
