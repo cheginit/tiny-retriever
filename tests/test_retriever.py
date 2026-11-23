@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import tempfile
 from pathlib import Path
 
@@ -141,6 +142,16 @@ class TestFetchErrorHandling:
             m.get("http://example.com/err", status=500)
             result = fetch("http://example.com/err", "text", raise_status=False, retries=1)
             assert result is None
+
+    def test_raise_status_false_logs_the_failure(self, caplog, tmp_path):
+        with aioresponses() as m, caplog.at_level(logging.WARNING, logger="tiny_retriever"):
+            m.get("http://example.com/err", status=500)
+            assert fetch("http://example.com/err", "text", raise_status=False, retries=1) is None
+            m.get("http://example.com/err", status=500)
+            download("http://example.com/err", tmp_path / "f.bin", raise_status=False, retries=1)
+        assert [r.levelname for r in caplog.records] == ["WARNING", "WARNING"]
+        assert all("example.com/err" in r.getMessage() for r in caplog.records)
+        assert "try again later" in caplog.text
 
     def test_raise_status_false_list_returns_none_elements(self):
         with aioresponses() as m:

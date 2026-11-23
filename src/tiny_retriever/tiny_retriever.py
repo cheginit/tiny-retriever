@@ -7,6 +7,7 @@ import atexit
 import hashlib
 import importlib.util
 import json
+import logging
 import math
 import os
 import random
@@ -45,6 +46,7 @@ from yarl import URL
 from tiny_retriever.exceptions import InputTypeError, InputValueError, ServiceError
 
 HAS_ORJSON = importlib.util.find_spec("orjson") is not None
+_logger = logging.getLogger(__name__)
 
 
 def _json_serialize(obj: Any) -> str:
@@ -300,7 +302,8 @@ async def _with_retries(
 
     Each attempt waits for a free slot of its host first, so its timeout
     does not include the wait. The last failure raises ``ServiceError``,
-    or returns ``None`` when ``raise_status`` is False.
+    or is logged as a warning and returns ``None`` when ``raise_status``
+    is False.
     """
     slot = slots[URL(url).host]
     for n in range(retries):
@@ -312,8 +315,10 @@ async def _with_retries(
         if n < retries - 1 and _is_retryable(error):
             await _backoff_sleep(n)
             continue
+        service_error = _service_error(error, url, n + 1, timeout)
         if raise_status:
-            raise _service_error(error, url, n + 1, timeout) from error
+            raise service_error from error
+        _logger.warning("%s", service_error)
         return None
     return None
 
@@ -428,7 +433,7 @@ def download(
         SSL configuration for the requests, by default True.
     raise_status : bool, optional
         Raise an exception if a request fails, by default True.
-        Otherwise, the exception is logged and the function continues.
+        Otherwise, the failure is logged as a warning and the function continues.
     retries : int, optional
         Number of attempts per request for transient errors, by default
         ``MAX_RETRIES`` (3, or the ``MAX_RETRIES`` environment variable).
@@ -740,7 +745,7 @@ def fetch(
         SSL configuration for the requests, by default True.
     raise_status : bool, optional
         Raise an exception if a request fails, by default True.
-        Otherwise, the exception is logged and the function continues.
+        Otherwise, the failure is logged as a warning and the function continues.
         The queries that failed will return ``None``.
     retries : int, optional
         Number of attempts per request for transient errors, by default
