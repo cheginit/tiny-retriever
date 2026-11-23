@@ -14,6 +14,7 @@ from aiohttp import web
 
 from tiny_retriever import check_downloads, download, fetch
 from tiny_retriever.exceptions import ServiceError
+from tiny_retriever.tiny_retriever import _get_loop_handler
 
 
 @pytest.fixture(autouse=True)
@@ -149,6 +150,28 @@ def test_ctrl_c_cancels_the_download(server, tmp_path):
     release.set()
     time.sleep(0.3)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_failure_cancels_the_rest_of_the_batch(server, monkeypatch):
+    async def busy(request):
+        return web.Response(status=503)
+
+    async def missing(request):
+        await asyncio.sleep(0.05)
+        return web.Response(status=404)
+
+    async def long_backoff(*_args, **_kwargs):
+        await asyncio.sleep(0.5)
+
+    async def running_tasks():
+        return [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+
+    server.handlers.update(busy=busy, missing=missing)
+    monkeypatch.setattr("tiny_retriever.tiny_retriever._backoff_sleep", long_backoff)
+    with pytest.raises(ServiceError, match="404"):
+        fetch([server.url("busy"), server.url("missing")], "text")
+    loop = _get_loop_handler().loop
+    assert asyncio.run_coroutine_threadsafe(running_tasks(), loop).result() == []
 
 
 class TestPermanentErrors:

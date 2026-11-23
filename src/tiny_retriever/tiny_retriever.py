@@ -292,6 +292,20 @@ def _run_in_event_loop(coro: Coroutine[Any, Any, T]) -> T:
         raise
 
 
+async def _gather(aws: Iterable[Awaitable[T]]) -> list[T]:
+    """Gather the results, cancelling and awaiting the rest once one fails.
+
+    The rest then finish before their session closes.
+    """
+    tasks = [asyncio.ensure_future(aw) for aw in aws]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def _host_slots(limit_per_host: int) -> defaultdict[str | None, asyncio.Semaphore]:
     """Create one semaphore per host, each allowing ``limit_per_host`` requests at a time."""
     return defaultdict(partial(asyncio.Semaphore, limit_per_host))
@@ -358,18 +372,16 @@ async def _filesize_session(
     )
     slots = _host_slots(limit_per_host)
     async with _client_session(limit_per_host, ssl) as session:
-        sizes = await asyncio.gather(
-            *(
-                _with_retries(
-                    partial(_get_filesize_once, session, url, client_timeout),
-                    url,
-                    slots,
-                    retries,
-                    timeout,
-                    raise_status=True,
-                )
-                for url in urls
+        sizes = await _gather(
+            _with_retries(
+                partial(_get_filesize_once, session, url, client_timeout),
+                url,
+                slots,
+                retries,
+                timeout,
+                raise_status=True,
             )
+            for url in urls
         )
     return [-1 if size is None else size for size in sizes]
 
@@ -392,8 +404,8 @@ async def _download_session(
     )
     slots = _host_slots(limit_per_host)
     async with _client_session(limit_per_host, ssl) as session:
-        await asyncio.gather(
-            *(
+        await _gather(
+            (
                 _with_retries(
                     partial(_stream_file_once, session, url, filepath, chunk_size, client_timeout),
                     url,
@@ -654,8 +666,8 @@ async def _batch_request(
     kwargs_list = [no_kwargs] * len(urls) if request_kwargs is None else request_kwargs
     slots = _host_slots(limit_per_host)
     async with _client_session(limit_per_host, ssl) as session:
-        return await asyncio.gather(  # pyright: ignore[reportReturnType]
-            *(
+        return await _gather(  # pyright: ignore[reportUnknownVariableType]
+            (
                 _with_retries(
                     partial(
                         _make_request_once,
