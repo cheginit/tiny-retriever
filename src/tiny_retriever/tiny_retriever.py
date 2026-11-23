@@ -68,7 +68,10 @@ MAX_CONCURRENT_CALLS = int(os.getenv("MAX_CONCURRENT_CALLS", "10"))
 CHUNK_SIZE = 1024 * 1024  # Default chunk size (1 MB)
 MAX_HOSTS = 4  # Maximum connections to a single host (rate-limited service)
 TIMEOUT = 2 * 60  # Per-request timeout for in seconds (2 minutes)
-MAX_RETRIES = 3  # Default number of retry attempts
+# Attempts per request and the first backoff in seconds (doubling, capped at 30 s):
+# the defaults wait about 60 to 90 s in all, enough to ride out a short outage.
+MAX_RETRIES = int(os.getenv("MAX_RETRIES", "6"))
+BACKOFF_FACTOR = float(os.getenv("BACKOFF_FACTOR", "2.0"))
 
 
 _HANDLED_EXCEPTIONS = (
@@ -87,7 +90,9 @@ def _is_retryable(exc: Exception) -> bool:
     return isinstance(exc, (ClientConnectorDNSError, asyncio.TimeoutError, OSError))
 
 
-async def _backoff_sleep(attempt: int, factor: float = 0.5, maximum: float = 30.0) -> None:
+async def _backoff_sleep(
+    attempt: int, factor: float = BACKOFF_FACTOR, maximum: float = 30.0
+) -> None:
     """Sleep with exponential backoff and jitter."""
     timeout = min(factor * (2.0**attempt), maximum)
     timeout += random.uniform(0, timeout * 0.5)  # noqa: S311
@@ -379,7 +384,8 @@ def download(
         Raise an exception if a request fails, by default True.
         Otherwise, the exception is logged and the function continues.
     retries : int, optional
-        Number of retry attempts for transient errors, by default 3.
+        Number of attempts per request for transient errors, by default
+        ``MAX_RETRIES`` (6, or the ``MAX_RETRIES`` environment variable).
 
     Raises
     ------
@@ -439,7 +445,8 @@ def check_downloads(
     ssl : bool or ssl.SSLContext, optional
         SSL configuration for the requests, by default True.
     retries : int, optional
-        Number of retry attempts for transient errors, by default 3.
+        Number of attempts per request for transient errors, by default
+        ``MAX_RETRIES`` (6, or the ``MAX_RETRIES`` environment variable).
 
     Returns
     -------
@@ -712,7 +719,8 @@ def fetch(
         Otherwise, the exception is logged and the function continues.
         The queries that failed will return ``None``.
     retries : int, optional
-        Number of retry attempts for transient errors, by default 3.
+        Number of attempts per request for transient errors, by default
+        ``MAX_RETRIES`` (6, or the ``MAX_RETRIES`` environment variable).
 
     Returns
     -------

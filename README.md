@@ -175,10 +175,11 @@ terry.download(urls, paths, retries=1)
 TinyRetriever can be configured through environment variables and function parameters:
 
 - `MAX_CONCURRENT_CALLS`: Maximum number of concurrent requests (default: 10)
+- `MAX_RETRIES`: Attempts per request for transient errors (default: 6)
+- `BACKOFF_FACTOR`: Seconds before the first retry, doubling up to 30 (default: 2.0)
 - Default chunk size for downloads: 1 MB
 - Default timeout: 2 minutes for fetch, 10 minutes for download
 - Default connections per host: 4
-- Default retry attempts: 3
 
 ## Contributing
 

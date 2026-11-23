@@ -599,3 +599,57 @@ class TestJsonSerialize:
         result = mod._json_serialize({"key": "value"})
         assert isinstance(result, str)
         assert '"key"' in result
+
+
+class TestRetryWindow:
+    URL = "http://example.com/flaky"
+
+    @staticmethod
+    def _record_sleeps(monkeypatch):
+        import asyncio
+
+        real_sleep = asyncio.sleep
+        waits = []
+
+        async def fake_sleep(delay, *args, **kwargs):
+            waits.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+        return waits
+
+    def test_default_retries_ride_out_five_502s(self, monkeypatch):
+        """Six attempts back off 2, 4, 8, 16, then 30 s (plus jitter): at least a minute."""
+        waits = self._record_sleeps(monkeypatch)
+        with aioresponses() as m:
+            for _ in range(5):
+                m.get(self.URL, status=502)
+            m.get(self.URL, body="ok")
+            assert fetch(self.URL, "text") == "ok"
+        backoffs = [w for w in waits if w > 0]
+        assert len(backoffs) == 5
+        for attempt, wait in enumerate(backoffs):
+            base = min(2.0 * 2**attempt, 30.0)
+            assert base <= wait <= 1.5 * base
+        assert sum(backoffs) >= 60
+
+    def test_gives_up_after_max_retries(self, monkeypatch):
+        self._record_sleeps(monkeypatch)
+        with aioresponses() as m:
+            for _ in range(6):
+                m.get(self.URL, status=502)
+            m.get(self.URL, body="ok")
+            with pytest.raises(ServiceError):
+                fetch(self.URL, "text")
+
+    def test_env_overrides_retry_defaults(self):
+        import os
+        import subprocess
+        import sys
+
+        code = "import tiny_retriever.tiny_retriever as t; print(t.MAX_RETRIES, t.BACKOFF_FACTOR)"
+        env = {**os.environ, "MAX_RETRIES": "2", "BACKOFF_FACTOR": "0.25"}
+        out = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+        )
+        assert out.stdout.split() == ["2", "0.25"]
