@@ -8,7 +8,7 @@ import errno
 import pytest
 from aiohttp import web
 
-from tiny_retriever import download, fetch
+from tiny_retriever import check_downloads, download, fetch
 from tiny_retriever.exceptions import ServiceError
 
 
@@ -100,6 +100,22 @@ class TestQueuing:
         server.handlers["slow"] = slow
         urls = [server.url("slow")] * 16
         assert fetch(urls, "text", limit_per_host=2, timeout=0.5) == ["ok"] * 16
+
+
+class TestCompression:
+    def test_compressible_file_downloads_and_checks(self, server, tmp_path):
+        csv = b"a,b\n" * 5000
+
+        async def compressible(request):
+            resp = web.Response(body=csv, content_type="text/csv")
+            resp.enable_compression()
+            return resp
+
+        server.handlers["csv"] = compressible
+        fp = tmp_path / "data.csv"
+        download(server.url("csv"), fp)
+        assert fp.read_bytes() == csv
+        assert check_downloads(server.url("csv"), fp) == {}
 
 
 class TestPermanentErrors:

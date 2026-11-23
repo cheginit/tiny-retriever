@@ -145,13 +145,17 @@ def _check_retries(retries: int) -> None:
         raise InputValueError(msg, ["an integer >= 1"])
 
 
+# Uncompressed bodies, so Content-Length is the size of the file on disk.
+_IDENTITY = {"Accept-Encoding": "identity"}
+
+
 async def _get_filesize_once(
     session: ClientSession,
     url: StrOrURL,
     timeout: ClientTimeout,
 ) -> int:
     """Single attempt to get remote file size from Content-Length header."""
-    async with session.get(url, timeout=timeout) as response:
+    async with session.get(url, timeout=timeout, headers=_IDENTITY) as response:
         return int(response.headers.get("Content-Length", -1))
 
 
@@ -175,7 +179,7 @@ async def _stream_file_once(
     - The body streams to ``<name>.part``, which replaces ``filepath`` only
       once complete, so a failed attempt leaves an existing file as it was.
     """
-    async with session.get(url, timeout=timeout) as response:
+    async with session.get(url, timeout=timeout, headers=_IDENTITY) as response:
         remote_size = int(response.headers.get("Content-Length", -1))
         if remote_size > 0 and await aiofiles.ospath.exists(filepath):
             stat = await aiofiles.os.stat(filepath)
@@ -191,7 +195,7 @@ async def _stream_file_once(
                     written += len(chunk)
             if remote_size > 0 and written != remote_size:
                 msg = f"Downloaded file size does not match expected size ({written} != {remote_size})"
-                raise ServiceError(msg, str(url))
+                raise ValueError(msg)
             await aiofiles.os.replace(part, filepath)
         finally:
             # Synchronous, so a second cancellation cannot skip it.

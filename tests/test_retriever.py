@@ -287,6 +287,12 @@ class TestDownload:
                 download("http://example.com/truncated", fp)
             assert not fp.exists()
 
+    def test_size_mismatch_respects_raise_status(self, tmp_path):
+        with aioresponses() as m:
+            m.get("http://example.com/f", body=b"short", headers={"Content-Length": "100"})
+            download("http://example.com/f", tmp_path / "out.bin", raise_status=False)
+        assert list(tmp_path.iterdir()) == []
+
     def test_failed_request_keeps_existing_file(self, tmp_path):
         fp = tmp_path / "out.csv"
         fp.write_bytes(b"cached")
