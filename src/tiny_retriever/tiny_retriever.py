@@ -492,6 +492,7 @@ def download(
     ------
     InputTypeError
         If urls and file_paths are not lists of the same size.
+        If any of file_paths is an existing directory.
     InputValueError
         If ``retries`` is less than 1.
     ServiceError
@@ -506,6 +507,9 @@ def download(
     if len(urls) != len(file_paths):
         msg = "urls/files_paths"
         raise InputTypeError(msg, "lists of the same size")
+    if dirs := [str(f) for f in file_paths if f.is_dir()]:
+        msg = "file_paths"
+        raise InputTypeError(msg, f"file paths; these are directories: {', '.join(dirs)}")
 
     for parent_dir in {f.parent for f in file_paths}:
         parent_dir.mkdir(parents=True, exist_ok=True)

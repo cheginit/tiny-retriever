@@ -71,6 +71,11 @@ class TestInputValidation:
         with pytest.raises(InputTypeError, match="lists of the same size"):
             download(["http://example.com/1", "http://example.com/2"], ["file1.txt"])
 
+    def test_download_to_a_directory(self, tmp_path):
+        with aioresponses() as m, pytest.raises(InputTypeError, match="directories"):
+            m.get("http://example.com/1", body="ok")
+            download("http://example.com/1", tmp_path)
+
     def test_check_downloads_length_mismatch(self):
         with pytest.raises(InputTypeError, match="lists of the same size"):
             check_downloads(["http://example.com/1", "http://example.com/2"], ["file1.txt"])
