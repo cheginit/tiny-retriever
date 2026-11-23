@@ -29,9 +29,12 @@ import aiofiles
 import aiofiles.os
 import aiofiles.ospath
 from aiohttp import (
-    ClientConnectorDNSError,
+    ClientConnectionError,
+    ClientError,
+    ClientPayloadError,
     ClientResponseError,
     ClientSession,
+    ClientSSLError,
     ClientTimeout,
     TCPConnector,
 )
@@ -95,20 +98,17 @@ MAX_RETRIES = int(_env_setting("MAX_RETRIES", 3, minimum=1, integer=True))
 BACKOFF_FACTOR = _env_setting("BACKOFF_FACTOR", 0.5, minimum=0)
 
 
-_HANDLED_EXCEPTIONS = (
-    ClientResponseError,
-    ClientConnectorDNSError,
-    OSError,
-    UnicodeDecodeError,
-    ValueError,
-)
+# Local file errors (OSError) are left out, so they raise as they are.
+_HANDLED_EXCEPTIONS = (ClientError, asyncio.TimeoutError, ValueError)
 
 
 def _is_retryable(exc: Exception) -> bool:
     """Check if an exception is transient and worth retrying."""
-    if isinstance(exc, ClientResponseError) and exc.status >= 500:
-        return True
-    return isinstance(exc, (ClientConnectorDNSError, asyncio.TimeoutError, OSError))
+    if isinstance(exc, ClientResponseError):
+        return exc.status >= 500
+    if isinstance(exc, ClientSSLError):
+        return False
+    return isinstance(exc, (ClientConnectionError, ClientPayloadError, asyncio.TimeoutError))
 
 
 async def _backoff_sleep(
@@ -412,6 +412,8 @@ def download(
         If ``retries`` is less than 1.
     ServiceError
         If the request fails or response cannot be processed.
+    OSError
+        If a file cannot be written, such as on a full disk.
     """
     _check_retries(retries)
     file_paths = [file_paths] if isinstance(file_paths, (str, Path)) else list(file_paths)

@@ -1,10 +1,12 @@
 # pyright: reportMissingParameterType=false,reportArgumentType=false,reportCallIssue=false
 from __future__ import annotations
 
+import asyncio
 import tempfile
 from pathlib import Path
 
 import pytest
+from aiohttp import ServerDisconnectedError
 from aioresponses import aioresponses
 
 from tiny_retriever import check_downloads, download, fetch, unique_filename
@@ -163,6 +165,14 @@ class TestFetchErrorHandling:
             )
             with pytest.raises((ServiceError, OSError)):
                 fetch("http://nonexistent.invalid/api", "text", retries=1)
+
+    def test_timeout_raises_service_error(self):
+        with aioresponses() as m:
+            m.get("http://example.com/slow", exception=asyncio.TimeoutError())
+            m.get("http://example.com/slow", exception=asyncio.TimeoutError())
+            with pytest.raises(ServiceError):
+                fetch("http://example.com/slow", "text", retries=1)
+            assert fetch("http://example.com/slow", "text", raise_status=False, retries=1) is None
 
     def test_value_error_raises_service_error(self):
         from tiny_retriever.exceptions import ServiceError
@@ -369,9 +379,9 @@ class TestFetchRetry:
             with pytest.raises(ServiceError):
                 fetch("http://example.com/api", "text", retries=3)
 
-    def test_retryable_oserror_then_succeeds(self):
+    def test_retryable_disconnect_then_succeeds(self):
         with aioresponses() as m:
-            m.get("http://example.com/api", exception=OSError("connection reset"))
+            m.get("http://example.com/api", exception=ServerDisconnectedError())
             m.get("http://example.com/api", body="ok")
             result = fetch("http://example.com/api", "text", retries=2)
             assert result == "ok"

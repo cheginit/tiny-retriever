@@ -1,0 +1,89 @@
+"""Behavior over real sockets, against the local server in conftest.py."""
+
+from __future__ import annotations
+
+import errno
+
+import pytest
+from aiohttp import web
+
+from tiny_retriever import download, fetch
+from tiny_retriever.exceptions import ServiceError
+
+
+@pytest.fixture(autouse=True)
+def backoffs(monkeypatch):
+    """Record each backoff instead of sleeping."""
+    waits = []
+
+    async def _record(attempt, *_args, **_kwargs):
+        waits.append(attempt)
+
+    monkeypatch.setattr("tiny_retriever.tiny_retriever._backoff_sleep", _record)
+    return waits
+
+
+async def _ok(request):
+    return web.Response(body=b"ok")
+
+
+async def _drop(request):
+    """Hang up without answering."""
+    request.transport.close()
+    return web.Response()
+
+
+async def _truncated(request):
+    """Promise 1000 bytes, send 500, and hang up."""
+    resp = web.StreamResponse(headers={"Content-Length": "1000"})
+    await resp.prepare(request)
+    await resp.write(b"x" * 500)
+    request.transport.close()
+    return resp
+
+
+class TestTransientErrors:
+    def test_disconnect_is_retried_then_reported(self, server):
+        server.handlers["drop"] = _drop
+        with pytest.raises(ServiceError, match="try again later"):
+            fetch(server.url("drop"), "text", retries=3)
+        assert server.hits["drop"] == 3
+        assert fetch(server.url("drop"), "text", raise_status=False, retries=1) is None
+
+    def test_recovers_after_disconnect(self, server):
+        async def flaky(request):
+            return await (_drop(request) if server.hits["flaky"] == 1 else _ok(request))
+
+        server.handlers["flaky"] = flaky
+        assert fetch(server.url("flaky"), "text", retries=2) == "ok"
+
+    def test_truncated_download_is_retried_and_keeps_existing_file(self, server, tmp_path):
+        server.handlers["cut"] = _truncated
+        fp = tmp_path / "out.bin"
+        fp.write_bytes(b"cached")
+        with pytest.raises(ServiceError, match="try again later"):
+            download(server.url("cut"), fp, retries=2)
+        assert server.hits["cut"] == 2
+        download(server.url("cut"), fp, raise_status=False, retries=1)
+        assert fp.read_bytes() == b"cached"
+        assert list(tmp_path.iterdir()) == [fp]
+
+
+class TestPermanentErrors:
+    def test_local_file_error_is_raised_as_is(self, server, tmp_path, monkeypatch, backoffs):
+        def disk_full(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        server.handlers["ok"] = _ok
+        monkeypatch.setattr("tiny_retriever.tiny_retriever.aiofiles.open", disk_full)
+        with pytest.raises(OSError, match="No space left"):
+            download(server.url("ok"), tmp_path / "out.bin", retries=3)
+        assert server.hits["ok"] == 1
+        assert backoffs == []
+
+    def test_tls_failure_is_not_called_temporary(self, server, backoffs):
+        server.handlers["ok"] = _ok
+        with pytest.raises(ServiceError) as err:
+            fetch(server.url("ok").replace("http:", "https:"), "text", retries=3)
+        assert "try again later" not in str(err.value)
+        assert backoffs == []

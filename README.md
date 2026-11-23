@@ -31,8 +31,8 @@ TinyRetriever provides the following features:
 - **Unique Filenames**: Generate unique filenames based on query parameters
 - **Works in Jupyter Notebooks**: Easily use TinyRetriever in Jupyter notebooks without
     any additional setup or dependencies
-- **Automatic Retries**: Exponential backoff with jitter for transient errors (5xx, DNS
-    failures, timeouts)
+- **Automatic Retries**: Exponential backoff with jitter for transient errors (5xx,
+    failed or dropped connections, cut-off responses, timeouts)
 - **Robust Error Handling**: Optional status raising and comprehensive error messages
 - **Performance Optimized**: Uses [`orjson`](https://github.com/ijl/orjson) when
     available for faster JSON serialization
@@ -162,8 +162,10 @@ except ServiceError as e:
 
 ### Retry Configuration
 
-All functions retry transient errors (5xx, DNS failures, timeouts) automatically with
-exponential backoff and jitter. You can control the number of attempts:
+All functions retry transient errors (5xx responses, failed or dropped connections,
+cut-off responses, timeouts) automatically with exponential backoff and jitter. Other
+errors, such as 4xx responses and TLS failures, fail at once, and local file errors such
+as a full disk raise as they are. You can control the number of attempts:
 
 ```python
 # Retry up to 5 times on transient errors
