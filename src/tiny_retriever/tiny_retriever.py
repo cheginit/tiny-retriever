@@ -392,13 +392,18 @@ def _fallback_charset(_: ClientResponse, body: bytes) -> str:
 def _client_session(limit_per_host: int, ssl: bool | SSLContext) -> ClientSession:
     """Create a session for one batch of requests."""
     connector = TCPConnector(limit_per_host=limit_per_host, limit=MAX_CONCURRENT_CALLS, ssl=ssl)
-    return ClientSession(
+    session = ClientSession(
         connector=connector,
         loop=_get_loop_handler().loop,
         json_serialize=_json_serialize,
         trust_env=True,
         fallback_charset_resolver=_fallback_charset,
     )
+    # aiohttp resends a GET whose connection drops before any response, doubling the
+    # attempts counted here. aiohttp's own test client turns it off with this private switch.
+    if hasattr(session, "_retry_connection"):
+        session._retry_connection = False  # pyright: ignore[reportPrivateUsage]
+    return session
 
 
 async def _filesize_session(

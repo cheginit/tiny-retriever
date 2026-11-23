@@ -56,6 +56,18 @@ class TestTransientErrors:
         assert server.hits["drop"] == 3
         assert fetch(server.url("drop"), "text", raise_status=False, retries=1) is None
 
+    def test_download_and_size_check_send_each_attempt_once(self, server, tmp_path):
+        server.handlers["drop"] = _drop
+        with pytest.raises(ServiceError, match=r"\(3 attempts failed\)"):
+            download(server.url("drop"), tmp_path / "new.bin", retries=3)
+        assert server.hits["drop"] == 3
+        server.hits.clear()
+        fp = tmp_path / "old.bin"
+        fp.write_bytes(b"cached")
+        with pytest.raises(ServiceError, match=r"\(3 attempts failed\)"):
+            check_downloads(server.url("drop"), fp, retries=3)
+        assert server.hits["drop"] == 3
+
     def test_recovers_after_disconnect(self, server):
         async def flaky(request):
             return await (_drop(request) if server.hits["flaky"] == 1 else _ok(request))
