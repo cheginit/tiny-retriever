@@ -364,6 +364,20 @@ class TestPermanentErrors:
         assert "try again later" not in str(err.value)
         assert (server.hits["bad"], backoffs) == (1, [])
 
+    def test_5xx_whose_body_times_out_is_not_retried(self, server, backoffs):
+        async def unavailable(request):
+            resp = web.StreamResponse(status=503, headers={"Content-Length": "1000"})
+            await resp.prepare(request)
+            await asyncio.sleep(5)
+            return resp
+
+        server.handlers["busy"] = unavailable
+        with pytest.raises(ServiceError) as err:
+            fetch(server.url("busy"), "text", timeout=0.2, retries=3)
+        assert err.value.status == 503
+        assert "try again later" in str(err.value)
+        assert (server.hits["busy"], backoffs) == (1, [])
+
     def test_certificate_fingerprint_mismatch_is_not_called_temporary(self, backoffs):
         calls = []
 

@@ -140,7 +140,10 @@ def _is_retryable(exc: Exception) -> bool:
 
     Timeouts are not, since each attempt already waited the full timeout.
     """
-    return _is_transient(exc) and not isinstance(exc, asyncio.TimeoutError)
+    timed_out = isinstance(exc, asyncio.TimeoutError) or isinstance(
+        exc.__cause__, asyncio.TimeoutError
+    )
+    return _is_transient(exc) and not timed_out
 
 
 async def _backoff_sleep(
@@ -182,11 +185,12 @@ async def _check_status(response: ClientResponse) -> None:
     if response.ok:
         return
     message = response.reason or ""
+    cause: Exception | None = None
     try:
         excerpt = (await response.content.read(_EXCERPT_BYTES)).decode(errors="replace").strip()
-    except (ClientError, asyncio.TimeoutError):
+    except (ClientError, asyncio.TimeoutError) as err:
         # The status is known, so a body that fails to arrive only loses the excerpt.
-        excerpt = ""
+        excerpt, cause = "", err
     if excerpt:
         message += f": {excerpt}"
     raise ClientResponseError(
@@ -195,7 +199,7 @@ async def _check_status(response: ClientResponse) -> None:
         status=response.status,
         message=message,
         headers=response.headers,
-    )
+    ) from cause
 
 
 async def _get_filesize_once(
