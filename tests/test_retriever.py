@@ -210,6 +210,13 @@ class TestFetchErrorHandling:
             with pytest.raises(ServiceError):
                 fetch("http://example.com/bad", "text")
 
+    def test_malformed_url_is_a_service_error(self, caplog):
+        with pytest.raises(ServiceError, match=r"http://\[broken"):
+            fetch("http://[broken", "text")
+        with caplog.at_level(logging.WARNING, logger="tiny_retriever"):
+            assert fetch("http://[broken", "text", raise_status=False) is None
+        assert "http://[broken" in caplog.text
+
     def test_value_error_no_raise_returns_none(self):
         with aioresponses() as m:
             m.get(

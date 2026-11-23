@@ -354,10 +354,9 @@ async def _with_retries(
     or is logged as a warning and returns ``None`` when ``raise_status``
     is False.
     """
-    slot = slots[URL(url).host]
     for n in range(retries):
         try:
-            async with slot:
+            async with slots[URL(url).host]:
                 return await attempt()
         except _HANDLED_EXCEPTIONS as ex:
             error = ex
