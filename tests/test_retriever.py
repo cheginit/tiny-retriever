@@ -665,6 +665,7 @@ class TestUniqueFilename:
 
 class TestJsonSerialize:
     def test_uses_orjson_when_available(self):
+        pytest.importorskip("orjson")
         import tiny_retriever.tiny_retriever as mod
 
         assert mod.HAS_ORJSON is True

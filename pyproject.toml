@@ -75,7 +75,6 @@ optional-dependencies.test = [
   "coverage[toml]",
   "pytest-cov",
   "pytest-sugar",
-  "shapely>=2",
 ]
 optional-dependencies.typecheck = [
   "pyright",

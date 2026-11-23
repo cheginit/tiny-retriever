@@ -7,7 +7,6 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from shapely import box
 
 from tiny_retriever.tiny_retriever import _AsyncLoopThread
 
@@ -33,25 +32,6 @@ def test_thread_safety():
 
     assert all(instance is instances[0] for instance in instances)
     assert instances[0]._running.is_set()
-
-
-def test_shapely_thread_safety():
-    """Test Shapely operations while async thread is running."""
-    _ = _AsyncLoopThread.get_instance()
-
-    def buffer_box():
-        box_geom = box(0, 0, 1, 1)
-        return box_geom.buffer(0.1).bounds
-
-    results = []
-    for _ in range(100):
-        try:
-            result = buffer_box()
-            results.append(result)
-        except Exception as e:  # noqa: PERF203
-            pytest.fail(f"Shapely operation failed: {e}")
-
-    assert len(results) == 100
 
 
 def test_async_operations():
@@ -161,4 +141,3 @@ def cleanup_after_test():
     if _AsyncLoopThread._instance is not None:
         _AsyncLoopThread._instance.stop()
     _AsyncLoopThread._instance = None
-    _AsyncLoopThread._cleanup_registered = False
