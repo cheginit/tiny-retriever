@@ -280,9 +280,16 @@ def _get_loop_handler() -> _AsyncLoopThread:
 
 
 def _run_in_event_loop(coro: Coroutine[Any, Any, T]) -> T:
-    """Run a coroutine in the dedicated asyncio event loop."""
-    handler = _get_loop_handler()
-    return asyncio.run_coroutine_threadsafe(coro, handler.loop).result()
+    """Run a coroutine in the dedicated asyncio event loop.
+
+    If the caller is interrupted, such as by Ctrl-C, the coroutine is cancelled.
+    """
+    future = asyncio.run_coroutine_threadsafe(coro, _get_loop_handler().loop)
+    try:
+        return future.result()
+    except BaseException:
+        future.cancel()
+        raise
 
 
 def _host_slots(limit_per_host: int) -> defaultdict[str | None, asyncio.Semaphore]:

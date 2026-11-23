@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import signal
+import sys
+import threading
+import time
 
 import pytest
 from aiohttp import web
@@ -116,6 +120,35 @@ class TestCompression:
         download(server.url("csv"), fp)
         assert fp.read_bytes() == csv
         assert check_downloads(server.url("csv"), fp) == {}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs signal.pthread_kill")
+def test_ctrl_c_cancels_the_download(server, tmp_path):
+    started, release = threading.Event(), threading.Event()
+
+    async def stalled(request):
+        resp = web.StreamResponse(headers={"Content-Length": "8"})
+        await resp.prepare(request)
+        await resp.write(b"1234")
+        started.set()
+        for _ in range(200):
+            if release.is_set():
+                break
+            await asyncio.sleep(0.01)
+        await resp.write(b"5678")
+        return resp
+
+    def interrupt(main):
+        if started.wait(2):
+            signal.pthread_kill(main, signal.SIGINT)
+
+    server.handlers["stalled"] = stalled
+    threading.Thread(target=interrupt, args=(threading.get_ident(),)).start()
+    with pytest.raises(KeyboardInterrupt):
+        download(server.url("stalled"), tmp_path / "out.bin", timeout=5)
+    release.set()
+    time.sleep(0.3)
+    assert list(tmp_path.iterdir()) == []
 
 
 class TestPermanentErrors:
