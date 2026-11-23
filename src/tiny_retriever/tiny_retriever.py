@@ -87,10 +87,11 @@ def _env_setting(name: str, default: float, *, minimum: float, integer: bool = F
     return value
 
 
-# Attempts per request and the first backoff in seconds (doubling, capped at 30 s):
-# the defaults wait about 60 to 90 s in all, enough to ride out a short outage.
-MAX_RETRIES = int(_env_setting("MAX_RETRIES", 6, minimum=1, integer=True))
-BACKOFF_FACTOR = _env_setting("BACKOFF_FACTOR", 2.0, minimum=0)
+# Attempts per request and the first backoff in seconds (doubling, capped at 30 s).
+# The defaults retry for about 2 s, then report the transient failure so the
+# caller can try again later.
+MAX_RETRIES = int(_env_setting("MAX_RETRIES", 3, minimum=1, integer=True))
+BACKOFF_FACTOR = _env_setting("BACKOFF_FACTOR", 0.5, minimum=0)
 
 
 _HANDLED_EXCEPTIONS = (
@@ -116,6 +117,16 @@ async def _backoff_sleep(
     timeout = min(factor * (2.0**attempt), maximum)
     timeout += random.uniform(0, timeout * 0.5)  # noqa: S311
     await asyncio.sleep(timeout)
+
+
+def _service_error(error: Exception, url: StrOrURL, retries: int) -> ServiceError:
+    """Wrap a request's final error, saying so when the failure is transient."""
+    msg = str(error)
+    if _is_retryable(error):
+        msg += (
+            f"\nThe service has a temporary problem ({retries} attempts failed); try again later."
+        )
+    return ServiceError(msg, str(url))
 
 
 def _check_retries(retries: int) -> None:
@@ -336,7 +347,7 @@ async def _stream_file(
             await _backoff_sleep(attempt)
             continue
         if raise_status:
-            raise ServiceError(str(error), str(url)) from error
+            raise _service_error(error, url, retries) from error
         return
 
 
@@ -411,7 +422,7 @@ def download(
         Otherwise, the exception is logged and the function continues.
     retries : int, optional
         Number of attempts per request for transient errors, by default
-        ``MAX_RETRIES`` (6, or the ``MAX_RETRIES`` environment variable).
+        ``MAX_RETRIES`` (3, or the ``MAX_RETRIES`` environment variable).
 
     Raises
     ------
@@ -475,7 +486,7 @@ def check_downloads(
         SSL configuration for the requests, by default True.
     retries : int, optional
         Number of attempts per request for transient errors, by default
-        ``MAX_RETRIES`` (6, or the ``MAX_RETRIES`` environment variable).
+        ``MAX_RETRIES`` (3, or the ``MAX_RETRIES`` environment variable).
 
     Returns
     -------
@@ -592,7 +603,7 @@ async def _make_request(
             await _backoff_sleep(attempt)
             continue
         if raise_status:
-            raise ServiceError(str(error), str(url)) from error
+            raise _service_error(error, url, retries) from error
         return None
     return None
 
@@ -752,7 +763,7 @@ def fetch(
         The queries that failed will return ``None``.
     retries : int, optional
         Number of attempts per request for transient errors, by default
-        ``MAX_RETRIES`` (6, or the ``MAX_RETRIES`` environment variable).
+        ``MAX_RETRIES`` (3, or the ``MAX_RETRIES`` environment variable).
 
     Returns
     -------

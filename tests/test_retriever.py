@@ -642,13 +642,12 @@ class TestRetryWindow:
         monkeypatch.setattr(tr, "asyncio", _Asyncio())
         return waits
 
-    def test_defaults_wait_at_least_a_minute(self):
-        """Six attempts back off 2, 4, 8, 16, then 30 s before jitter."""
+    def test_defaults_retry_briefly(self):
+        """Three attempts back off 0.5 then 1 s before jitter, then the error surfaces."""
         out = _settings_in_clean_env()
         assert out.returncode == 0, out.stderr
         attempts, factor = out.stdout.split()
-        assert (int(attempts), float(factor)) == (6, 2.0)
-        assert sum(min(2.0 * 2**a, 30.0) for a in range(5)) >= 60
+        assert (int(attempts), float(factor)) == (3, 0.5)
 
     def test_default_retries_ride_out_failures(self, monkeypatch):
         from tiny_retriever import tiny_retriever as tr
@@ -673,9 +672,18 @@ class TestRetryWindow:
             for _ in range(tr.MAX_RETRIES):
                 m.get(self.URL, status=502)
             m.get(self.URL, body="ok")
-            with pytest.raises(ServiceError):
+            with pytest.raises(ServiceError, match=r"temporary problem .* try again later"):
                 fetch(self.URL, "text")
             assert sum(len(calls) for calls in m.requests.values()) == tr.MAX_RETRIES
+
+    def test_permanent_errors_do_not_suggest_retrying(self, monkeypatch):
+        self._record_sleeps(monkeypatch)
+        with aioresponses() as m:
+            m.get(self.URL, status=404)
+            with pytest.raises(ServiceError) as err:
+                fetch(self.URL, "text")
+            assert sum(len(calls) for calls in m.requests.values()) == 1
+        assert "try again later" not in str(err.value)
 
     def test_env_overrides_retry_defaults(self):
         out = _settings_in_clean_env(MAX_RETRIES="2", BACKOFF_FACTOR="0.25")
