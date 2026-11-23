@@ -1,6 +1,8 @@
 # pyright: reportMissingParameterType=false,reportArgumentType=false,reportCallIssue=false
 from __future__ import annotations
 
+import pickle
+
 import pytest
 from aioresponses import aioresponses
 
@@ -131,6 +133,18 @@ class TestExceptionClasses:
         assert "connection refused" in err.message
         assert "http://example.com" in err.message
         assert err.status is None
+
+    @pytest.mark.parametrize("status", [None, 404])
+    def test_service_error_survives_pickling(self, status):
+        err = ServiceError("not found", "http://example.com/f", status)
+        copy = pickle.loads(pickle.dumps(err))
+        assert type(copy) is ServiceError
+        assert (str(copy), copy.message, copy.url, copy.status) == (
+            str(err),
+            err.message,
+            "http://example.com/f",
+            status,
+        )
 
     def test_input_value_error_message(self):
         err = InputValueError("method", ("get", "post"))

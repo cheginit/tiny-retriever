@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
@@ -16,7 +16,7 @@ class ServiceError(Exception):
     err : str
         Service error message.
     url : str
-        The requested URL.
+        The requested URL. Also available as the ``url`` attribute.
     status : int, optional
         HTTP status of the response, or ``None`` (default) when the
         request failed without one. Also available as the ``status``
@@ -24,10 +24,16 @@ class ServiceError(Exception):
     """
 
     def __init__(self, err: str, url: str, status: int | None = None) -> None:
+        self._err = err
+        self.url = url
         self.status = status
         self.message = "Service returned the following error message:\n"
         self.message += f"URL: {url}\nERROR: {err}\n"
         super().__init__(self.message)
+
+    def __reduce__(self) -> tuple[type[ServiceError], tuple[str, str, int | None], dict[str, Any]]:
+        # args holds only the formatted message, so rebuild from the constructor arguments.
+        return type(self), (self._err, self.url, self.status), self.__dict__
 
 
 class InputValueError(Exception):

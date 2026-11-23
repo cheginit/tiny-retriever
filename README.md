@@ -165,7 +165,8 @@ except ServiceError as e:
 ```
 
 For an HTTP error, the message quotes the start of the response body, and `e.status`
-holds the status code. `e.status` is `None` when the request got no response.
+holds the status code. `e.status` is `None` when the request got no response. `e.url`
+holds the requested URL.
 
 ### Retry Configuration
 
