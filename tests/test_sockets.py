@@ -8,7 +8,6 @@ import os
 import signal
 import sys
 import threading
-import time
 
 import aiofiles.os
 import aiofiles.threadpool
@@ -233,31 +232,47 @@ class TestTemporaryFiles:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs signal.pthread_kill")
-def test_ctrl_c_cancels_the_download(server, tmp_path):
-    started, release = threading.Event(), threading.Event()
+def test_ctrl_c_cancels_the_download(server, tmp_path, monkeypatch):
+    part_open, release = threading.Event(), threading.Event()
+    real_open = aiofiles.threadpool.sync_open
+
+    def open_and_report(file, *args, **kwargs):
+        part_open.set()
+        return real_open(file, *args, **kwargs)
 
     async def stalled(request):
         resp = web.StreamResponse(headers={"Content-Length": "8"})
         await resp.prepare(request)
         await resp.write(b"1234")
-        started.set()
-        for _ in range(200):
-            if release.is_set():
-                break
-            await asyncio.sleep(0.01)
+        await asyncio.to_thread(release.wait, 2)
         await resp.write(b"5678")
         return resp
 
+    armed = True
+
+    def on_sigint(*_args):
+        # Drop a signal that comes once the download is over, so it cannot hit pytest.
+        if armed:
+            raise KeyboardInterrupt
+
     def interrupt(main):
-        if started.wait(2):
+        if part_open.wait(2):
             signal.pthread_kill(main, signal.SIGINT)
 
     server.handlers["stalled"] = stalled
-    threading.Thread(target=interrupt, args=(threading.get_ident(),)).start()
-    with pytest.raises(KeyboardInterrupt):
-        download(server.url("stalled"), tmp_path / "out.bin", timeout=5)
-    release.set()
-    time.sleep(0.3)
+    monkeypatch.setattr(aiofiles.threadpool, "sync_open", open_and_report)
+    previous = signal.signal(signal.SIGINT, on_sigint)
+    sender = threading.Thread(target=interrupt, args=(threading.get_ident(),))
+    sender.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            download(server.url("stalled"), tmp_path / "out.bin", timeout=5)
+    finally:
+        armed = False
+        release.set()
+        sender.join()
+        signal.signal(signal.SIGINT, previous)
+    # The interrupted call returns only after the temporary file is gone.
     assert list(tmp_path.iterdir()) == []
 
 
