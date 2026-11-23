@@ -91,6 +91,11 @@ class TestFetchJson:
             result = fetch(["http://example.com/a", "http://example.com/b"], "json")
             assert result == [{"a": 1}, {"b": 2}]
 
+    def test_json_served_as_text(self):
+        with aioresponses() as m:
+            m.get("http://example.com/json", body='{"a": 1}', content_type="text/plain")
+            assert fetch("http://example.com/json", "json") == {"a": 1}
+
     def test_post_with_json_body(self):
         with aioresponses() as m:
             m.post("http://example.com/api", payload={"status": "ok"})

@@ -803,7 +803,7 @@ def fetch(
 
     handlers: dict[ReturnType, _ResponseHandler] = {  # pyright: ignore[reportAssignmentType]
         "text": lambda r: r.text(),
-        "json": lambda r: r.json(),
+        "json": lambda r: r.json(content_type=None),
         "binary": lambda r: r.read(),
     }
 
