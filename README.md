@@ -163,6 +163,9 @@ except ServiceError as e:
     print(f"Request failed: {e}")
 ```
 
+For an HTTP error, the message quotes the start of the response body, and `e.status`
+holds the status code. `e.status` is `None` when the request got no response.
+
 ### Retry Configuration
 
 All functions retry transient errors (5xx responses, failed or dropped connections,

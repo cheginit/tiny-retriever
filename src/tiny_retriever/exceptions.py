@@ -15,9 +15,16 @@ class ServiceError(Exception):
     ----------
     err : str
         Service error message.
+    url : str
+        The requested URL.
+    status : int, optional
+        HTTP status of the response, or ``None`` (default) when the
+        request failed without one. Also available as the ``status``
+        attribute.
     """
 
-    def __init__(self, err: str, url: str) -> None:
+    def __init__(self, err: str, url: str, status: int | None = None) -> None:
+        self.status = status
         self.message = "Service returned the following error message:\n"
         self.message += f"URL: {url}\nERROR: {err}\n"
         super().__init__(self.message)

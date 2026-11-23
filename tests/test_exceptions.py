@@ -86,6 +86,16 @@ class TestServiceError:
             with pytest.raises(ServiceError, match=r"example\.com/fail"):
                 fetch("http://example.com/fail", "text", retries=1)
 
+    def test_http_error_keeps_status_and_body_excerpt(self):
+        body = "Invalid parameter 'foo'" + "x" * 2000
+        with aioresponses() as m:
+            m.get("http://example.com/bad", status=400, body=body)
+            with pytest.raises(ServiceError) as err:
+                fetch("http://example.com/bad", "text")
+        assert err.value.status == 400
+        assert "Invalid parameter 'foo'" in str(err.value)
+        assert len(str(err.value)) < 700
+
     def test_download_http_error(self):
         with aioresponses() as m:
             m.get("http://example.com/file", status=503)
@@ -98,6 +108,7 @@ class TestExceptionClasses:
         err = ServiceError("connection refused", "http://example.com")
         assert "connection refused" in err.message
         assert "http://example.com" in err.message
+        assert err.status is None
 
     def test_input_value_error_message(self):
         err = InputValueError("method", ("get", "post"))

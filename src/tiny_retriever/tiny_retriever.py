@@ -137,7 +137,8 @@ def _service_error(error: Exception, url: StrOrURL, attempts: int, timeout: floa
     if _is_transient(error):
         failed = "1 attempt" if attempts == 1 else f"{attempts} attempts"
         msg += f"\nThe service has a temporary problem ({failed} failed); try again later."
-    return ServiceError(msg, str(url))
+    status = error.status if isinstance(error, ClientResponseError) else None
+    return ServiceError(msg, str(url), status)
 
 
 def _check_retries(retries: int) -> None:
@@ -149,6 +150,24 @@ def _check_retries(retries: int) -> None:
 
 # Uncompressed bodies, so Content-Length is the size of the file on disk.
 _IDENTITY = {"Accept-Encoding": "identity"}
+_EXCERPT_BYTES = 500
+
+
+async def _check_status(response: ClientResponse) -> None:
+    """Raise ``ClientResponseError`` for an HTTP error status, quoting the start of its body."""
+    if response.ok:
+        return
+    message = response.reason or ""
+    excerpt = (await response.content.read(_EXCERPT_BYTES)).decode(errors="replace").strip()
+    if excerpt:
+        message += f": {excerpt}"
+    raise ClientResponseError(
+        response.request_info,
+        response.history,
+        status=response.status,
+        message=message,
+        headers=response.headers,
+    )
 
 
 async def _get_filesize_once(
@@ -158,6 +177,7 @@ async def _get_filesize_once(
 ) -> int:
     """Single attempt to get remote file size from Content-Length header."""
     async with session.get(url, timeout=timeout, headers=_IDENTITY) as response:
+        await _check_status(response)
         return int(response.headers.get("Content-Length", -1))
 
 
@@ -182,6 +202,7 @@ async def _stream_file_once(
       once complete, so a failed attempt leaves an existing file as it was.
     """
     async with session.get(url, timeout=timeout, headers=_IDENTITY) as response:
+        await _check_status(response)
         remote_size = int(response.headers.get("Content-Length", -1))
         if remote_size > 0 and await aiofiles.ospath.exists(filepath):
             stat = await aiofiles.os.stat(filepath)
@@ -218,6 +239,7 @@ async def _make_request_once(
 ) -> ResponseT:
     """Single attempt to make an HTTP request and process the response."""
     async with session.request(method, url, timeout=ClientTimeout(timeout), **kwargs) as response:
+        await _check_status(response)
         return await response_handler(response)
 
 
@@ -361,7 +383,6 @@ def _client_session(limit_per_host: int, ssl: bool | SSLContext) -> ClientSessio
         loop=_get_loop_handler().loop,
         json_serialize=_json_serialize,
         trust_env=True,
-        raise_for_status=True,
         fallback_charset_resolver=_fallback_charset,
     )
 
