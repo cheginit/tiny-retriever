@@ -277,6 +277,37 @@ class TestDownload:
                 download("http://example.com/truncated", fp)
             assert not fp.exists()
 
+    def test_failed_request_keeps_existing_file(self, tmp_path):
+        fp = tmp_path / "out.csv"
+        fp.write_bytes(b"cached")
+        with aioresponses() as m:
+            m.get("http://example.com/f", status=500)
+            m.get("http://example.com/f", status=404)
+            with pytest.raises(ServiceError):
+                download("http://example.com/f", fp, retries=1)
+            download("http://example.com/f", fp, raise_status=False)
+        assert fp.read_bytes() == b"cached"
+        assert list(tmp_path.iterdir()) == [fp]
+
+    def test_incomplete_download_keeps_existing_file(self, tmp_path):
+        fp = tmp_path / "out.csv"
+        fp.write_bytes(b"cached")
+        with aioresponses() as m:
+            m.get("http://example.com/f", body=b"short", headers={"Content-Length": "100"})
+            with pytest.raises(ServiceError, match="does not match expected size"):
+                download("http://example.com/f", fp)
+        assert fp.read_bytes() == b"cached"
+        assert list(tmp_path.iterdir()) == [fp]
+
+    def test_complete_download_replaces_existing_file(self, tmp_path):
+        fp = tmp_path / "out.csv"
+        fp.write_bytes(b"stale")
+        with aioresponses() as m:
+            m.get("http://example.com/f", body=b"fresh data", headers={"Content-Length": "10"})
+            download("http://example.com/f", fp)
+        assert fp.read_bytes() == b"fresh data"
+        assert list(tmp_path.iterdir()) == [fp]
+
     def test_no_content_length_skips_size_check(self):
         with aioresponses() as m, tempfile.TemporaryDirectory() as tmp:
             m.get("http://example.com/f", body=b"data", headers={})

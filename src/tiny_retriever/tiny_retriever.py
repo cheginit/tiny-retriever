@@ -171,6 +171,8 @@ async def _stream_file_once(
       does not depend on filesystem flush timing.
     - When ``Content-Length`` is absent the download is accepted as-is
       because no server-side reference is available.
+    - The body streams to ``<name>.part``, which replaces ``filepath`` only
+      once complete, so a failed attempt leaves an existing file as it was.
     """
     async with session.get(url, timeout=timeout) as response:
         remote_size = int(response.headers.get("Content-Length", -1))
@@ -179,18 +181,20 @@ async def _stream_file_once(
             if stat.st_size == remote_size:
                 return
 
-        written = 0
-        async with aiofiles.open(filepath, "wb") as file:
-            async for chunk in response.content.iter_chunked(chunk_size):
-                await file.write(chunk)
-                written += len(chunk)
-        if remote_size > 0 and written != remote_size:
-            await aiofiles.os.unlink(filepath)
-            msg = f"Downloaded file size does not match expected size ({written} != {remote_size})"
-            raise ServiceError(
-                msg,
-                str(url),
-            )
+        part = filepath.with_name(f"{filepath.name}.part")
+        try:
+            written = 0
+            async with aiofiles.open(part, "wb") as file:
+                async for chunk in response.content.iter_chunked(chunk_size):
+                    await file.write(chunk)
+                    written += len(chunk)
+            if remote_size > 0 and written != remote_size:
+                msg = f"Downloaded file size does not match expected size ({written} != {remote_size})"
+                raise ServiceError(msg, str(url))
+            await aiofiles.os.replace(part, filepath)
+        finally:
+            # Synchronous, so a second cancellation cannot skip it.
+            part.unlink(missing_ok=True)
 
 
 class _ResponseHandler(Protocol):
@@ -333,16 +337,11 @@ async def _stream_file(
     timeout: ClientTimeout,
     retries: int,
 ) -> None:
-    """Stream the response to a file with retries.
-
-    Partial files from failed attempts are removed before retrying.
-    """
+    """Stream the response to a file with retries."""
     for attempt in range(retries):
         _, error = await _try_once(_stream_file_once(session, url, filepath, chunk_size, timeout))
         if error is None:
             return
-        if await aiofiles.ospath.exists(filepath):
-            await aiofiles.os.unlink(filepath)
         if attempt < retries - 1 and _is_retryable(error):
             await _backoff_sleep(attempt)
             continue
@@ -402,6 +401,9 @@ def download(
     retries: int = MAX_RETRIES,
 ) -> None:
     """Download multiple files concurrently by streaming their content to disk.
+
+    Each file streams to ``<name>.part`` next to it and replaces the target
+    only once complete, so a failed download leaves an existing file unchanged.
 
     Parameters
     ----------

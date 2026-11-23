@@ -87,6 +87,9 @@ paths = [Path("downloads", p) for p in paths]
 terry.download(urls, paths)
 ```
 
+Each file streams to `<name>.part` and replaces the target only once complete, so a
+failed download leaves an existing file unchanged.
+
 ### Fetching Data
 
 ```python
