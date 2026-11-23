@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 
 import pytest
@@ -67,6 +68,27 @@ class TestTransientErrors:
         download(server.url("cut"), fp, raise_status=False, retries=1)
         assert fp.read_bytes() == b"cached"
         assert list(tmp_path.iterdir()) == [fp]
+
+
+async def _hang(request):
+    await asyncio.sleep(5)
+    return web.Response()
+
+
+class TestTimeouts:
+    def test_fetch_timeout_is_not_retried_and_says_how_long(self, server):
+        server.handlers["hang"] = _hang
+        with pytest.raises(ServiceError) as err:
+            fetch(server.url("hang"), "text", timeout=0.2, retries=3)
+        assert server.hits["hang"] == 1
+        assert "Timed out after 0.2 s" in str(err.value)
+        assert "(1 attempt failed); try again later" in str(err.value)
+
+    def test_download_timeout_is_not_retried_and_says_how_long(self, server, tmp_path):
+        server.handlers["hang"] = _hang
+        with pytest.raises(ServiceError, match=r"Timed out after 0\.2 s"):
+            download(server.url("hang"), tmp_path / "out.bin", timeout=0.2, retries=3)
+        assert server.hits["hang"] == 1
 
 
 class TestPermanentErrors:

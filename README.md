@@ -32,7 +32,7 @@ TinyRetriever provides the following features:
 - **Works in Jupyter Notebooks**: Easily use TinyRetriever in Jupyter notebooks without
     any additional setup or dependencies
 - **Automatic Retries**: Exponential backoff with jitter for transient errors (5xx,
-    failed or dropped connections, cut-off responses, timeouts)
+    failed or dropped connections, cut-off responses)
 - **Robust Error Handling**: Optional status raising and comprehensive error messages
 - **Performance Optimized**: Uses [`orjson`](https://github.com/ijl/orjson) when
     available for faster JSON serialization
@@ -163,9 +163,11 @@ except ServiceError as e:
 ### Retry Configuration
 
 All functions retry transient errors (5xx responses, failed or dropped connections,
-cut-off responses, timeouts) automatically with exponential backoff and jitter. Other
-errors, such as 4xx responses and TLS failures, fail at once, and local file errors such
-as a full disk raise as they are. You can control the number of attempts:
+cut-off responses) automatically with exponential backoff and jitter. A timeout is
+reported as transient without a retry, since the request already waited the full
+timeout. Other errors, such as 4xx responses and TLS failures, fail at once, and local
+file errors such as a full disk raise as they are. You can control the number of
+attempts:
 
 ```python
 # Retry up to 5 times on transient errors

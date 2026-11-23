@@ -102,13 +102,21 @@ BACKOFF_FACTOR = _env_setting("BACKOFF_FACTOR", 0.5, minimum=0)
 _HANDLED_EXCEPTIONS = (ClientError, asyncio.TimeoutError, ValueError)
 
 
-def _is_retryable(exc: Exception) -> bool:
-    """Check if an exception is transient and worth retrying."""
+def _is_transient(exc: Exception) -> bool:
+    """Check if a failure is likely temporary, so trying again later may work."""
     if isinstance(exc, ClientResponseError):
         return exc.status >= 500
     if isinstance(exc, ClientSSLError):
         return False
     return isinstance(exc, (ClientConnectionError, ClientPayloadError, asyncio.TimeoutError))
+
+
+def _is_retryable(exc: Exception) -> bool:
+    """Check if a failure is worth retrying now.
+
+    Timeouts are not, since each attempt already waited the full timeout.
+    """
+    return _is_transient(exc) and not isinstance(exc, asyncio.TimeoutError)
 
 
 async def _backoff_sleep(
@@ -120,13 +128,12 @@ async def _backoff_sleep(
     await asyncio.sleep(timeout)
 
 
-def _service_error(error: Exception, url: StrOrURL, retries: int) -> ServiceError:
+def _service_error(error: Exception, url: StrOrURL, attempts: int, timeout: float) -> ServiceError:
     """Wrap a request's final error, saying so when the failure is transient."""
-    msg = str(error)
-    if _is_retryable(error):
-        msg += (
-            f"\nThe service has a temporary problem ({retries} attempts failed); try again later."
-        )
+    msg = str(error) or f"Timed out after {timeout:g} s"
+    if _is_transient(error):
+        failed = "1 attempt" if attempts == 1 else f"{attempts} attempts"
+        msg += f"\nThe service has a temporary problem ({failed} failed); try again later."
     return ServiceError(msg, str(url))
 
 
@@ -275,6 +282,7 @@ async def _with_retries(
     attempt: Callable[[], Awaitable[T]],
     url: StrOrURL,
     retries: int,
+    timeout: float,
     raise_status: bool,
 ) -> T | None:
     """Run ``attempt`` up to ``retries`` times while it fails transiently.
@@ -291,7 +299,7 @@ async def _with_retries(
             await _backoff_sleep(n)
             continue
         if raise_status:
-            raise _service_error(error, url, retries) from error
+            raise _service_error(error, url, n + 1, timeout) from error
         return None
     return None
 
@@ -329,6 +337,7 @@ async def _filesize_session(
                     partial(_get_filesize_once, session, url, client_timeout),
                     url,
                     retries,
+                    timeout,
                     raise_status=False,
                 )
                 for url in urls
@@ -360,6 +369,7 @@ async def _download_session(
                     partial(_stream_file_once, session, url, filepath, chunk_size, client_timeout),
                     url,
                     retries,
+                    timeout,
                     raise_status,
                 )
                 for url, filepath in zip(urls, files, strict=False)
@@ -403,6 +413,7 @@ def download(
     retries : int, optional
         Number of attempts per request for transient errors, by default
         ``MAX_RETRIES`` (3, or the ``MAX_RETRIES`` environment variable).
+        A timeout is not retried, since the attempt already waited ``timeout``.
 
     Raises
     ------
@@ -469,6 +480,7 @@ def check_downloads(
     retries : int, optional
         Number of attempts per request for transient errors, by default
         ``MAX_RETRIES`` (3, or the ``MAX_RETRIES`` environment variable).
+        A timeout is not retried, since the attempt already waited ``timeout``.
 
     Returns
     -------
@@ -621,6 +633,7 @@ async def _batch_request(
                     ),
                     url,
                     retries,
+                    timeout,
                     raise_status,
                 )
                 for url, kwargs in zip(urls, kwargs_list, strict=False)
@@ -707,6 +720,7 @@ def fetch(
     retries : int, optional
         Number of attempts per request for transient errors, by default
         ``MAX_RETRIES`` (3, or the ``MAX_RETRIES`` environment variable).
+        A timeout is not retried, since the attempt already waited ``timeout``.
 
     Returns
     -------
