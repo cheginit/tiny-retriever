@@ -295,7 +295,6 @@ class _AsyncLoopThread(Thread):
         """Stop the event loop thread."""
         if self._running.is_set():
             self.loop.call_soon_threadsafe(self.loop.stop)
-            self._running.wait()  # Wait for event to be cleared
             self.join()  # Wait for thread to finish
 
 
