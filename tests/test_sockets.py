@@ -174,6 +174,17 @@ def test_failure_cancels_the_rest_of_the_batch(server, monkeypatch):
     assert asyncio.run_coroutine_threadsafe(running_tasks(), loop).result() == []
 
 
+def test_text_without_charset_is_utf8_then_latin1(server):
+    async def utf8(request):
+        return web.Response(body="café".encode(), content_type="text/plain")
+
+    async def latin1(request):
+        return web.Response(body="café".encode("latin1"), content_type="text/plain")
+
+    server.handlers.update(utf8=utf8, latin1=latin1)
+    assert fetch([server.url("utf8"), server.url("latin1")], "text") == ["café", "café"]
+
+
 class TestPermanentErrors:
     def test_local_file_error_is_raised_as_is(self, server, tmp_path, monkeypatch, backoffs):
         def disk_full(*_args, **_kwargs):

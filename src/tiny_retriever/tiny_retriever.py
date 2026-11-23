@@ -344,6 +344,15 @@ async def _with_retries(
     return None
 
 
+def _fallback_charset(_: ClientResponse, body: bytes) -> str:
+    """Pick the charset of a text body that declares none: UTF-8 if it decodes, else latin1."""
+    try:
+        body.decode("utf-8")
+    except UnicodeDecodeError:
+        return "latin1"
+    return "utf-8"
+
+
 def _client_session(limit_per_host: int, ssl: bool | SSLContext) -> ClientSession:
     """Create a session for one batch of requests."""
     connector = TCPConnector(limit_per_host=limit_per_host, limit=MAX_CONCURRENT_CALLS, ssl=ssl)
@@ -353,7 +362,7 @@ def _client_session(limit_per_host: int, ssl: bool | SSLContext) -> ClientSessio
         json_serialize=_json_serialize,
         trust_env=True,
         raise_for_status=True,
-        fallback_charset_resolver=lambda r, _: r.charset or "latin1",
+        fallback_charset_resolver=_fallback_charset,
     )
 
 
