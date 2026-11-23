@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import tempfile
 from pathlib import Path
 
@@ -789,3 +790,17 @@ class TestRetryWindow:
             download(self.URL, tmp_path / "f.bin", retries=retries)
         with pytest.raises(InputValueError, match="Given retries"):
             check_downloads(self.URL, tmp_path / "f.bin", retries=retries)
+
+
+def test_readme_imports_work():
+    readme = (Path(__file__).parents[1] / "README.md").read_text()
+    blocks = re.findall(r"```python\n(.*?)```", readme, flags=re.DOTALL)
+    imports = [
+        line
+        for block in blocks
+        for line in block.splitlines()
+        if line.startswith(("import", "from"))
+    ]
+    assert imports
+    for line in imports:
+        exec(line, {})

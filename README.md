@@ -155,7 +155,8 @@ responses = terry.fetch(
 ### Error Handling
 
 ```python
-from tiny_retriever import fetch, ServiceError
+from tiny_retriever import fetch
+from tiny_retriever.exceptions import ServiceError
 
 try:
     responses = fetch(urls, return_type="json", raise_status=True)
