@@ -733,9 +733,9 @@ def _check_url_kwargs(
         raise InputTypeError(msg, "Iterable or Sequence")
 
     url_list = list(urls)
-    if any(not isinstance(url, str) for url in url_list):
+    if any(not isinstance(url, (str, URL)) for url in url_list):  # pyright: ignore[reportUnnecessaryIsInstance]
         msg = "urls"
-        raise InputTypeError(msg, "list of str")
+        raise InputTypeError(msg, "list of str or yarl.URL")
 
     if request_kwargs is None:
         kwargs_list = None
@@ -782,7 +782,7 @@ def fetch(
 
     Parameters
     ----------
-    urls : str, list of str
+    urls : str, yarl.URL, or list of them
         URL(s) to fetch data from.
     return_type : {"text", "json", "binary"}
         Desired response format, which can be ``text``, ``json``, or ``binary``.

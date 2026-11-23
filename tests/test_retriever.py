@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from aiohttp import ServerDisconnectedError
 from aioresponses import aioresponses
+from yarl import URL
 
 from tiny_retriever import check_downloads, download, fetch, unique_filename
 from tiny_retriever.exceptions import ServiceError
@@ -28,6 +29,13 @@ class TestFetchText:
             m.get("http://example.com/data", body="hello")
             result = fetch(["http://example.com/data"], "text")
             assert result == ["hello"]
+
+    def test_yarl_urls(self):
+        with aioresponses() as m:
+            m.get("http://example.com/1", body="first")
+            m.get("http://example.com/1", body="again")
+            assert fetch(URL("http://example.com/1"), "text") == "first"
+            assert fetch([URL("http://example.com/1")], "text") == ["again"]
 
     def test_multiple_urls(self):
         with aioresponses() as m:
