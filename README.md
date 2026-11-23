@@ -181,6 +181,8 @@ TinyRetriever can be configured through environment variables and function param
 - Default timeout: 2 minutes for fetch, 10 minutes for download
 - Default connections per host: 4
 
+The environment variables are read once, when `tiny_retriever` is first imported.
+
 ## Contributing
 
 We welcome contributions! Please see the

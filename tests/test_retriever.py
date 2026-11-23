@@ -601,55 +601,112 @@ class TestJsonSerialize:
         assert '"key"' in result
 
 
+def _settings_in_clean_env(**env_vars):
+    """Import tiny_retriever in a fresh interpreter whose environment has only ``env_vars`` set."""
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k not in ("MAX_RETRIES", "BACKOFF_FACTOR")}
+    code = "import tiny_retriever.tiny_retriever as t; print(t.MAX_RETRIES, t.BACKOFF_FACTOR)"
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        env={**env, **env_vars},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 class TestRetryWindow:
     URL = "http://example.com/flaky"
 
     @staticmethod
     def _record_sleeps(monkeypatch):
+        """Record the module's backoff sleeps without sleeping or touching asyncio itself."""
         import asyncio
 
-        real_sleep = asyncio.sleep
+        from tiny_retriever import tiny_retriever as tr
+
         waits = []
 
-        async def fake_sleep(delay, *args, **kwargs):
-            waits.append(delay)
-            await real_sleep(0)
+        class _Asyncio:
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
 
-        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+            @staticmethod
+            async def sleep(delay, *args, **kwargs):
+                waits.append(delay)
+                await asyncio.sleep(0)
+
+        monkeypatch.setattr(tr, "asyncio", _Asyncio())
         return waits
 
-    def test_default_retries_ride_out_five_502s(self, monkeypatch):
-        """Six attempts back off 2, 4, 8, 16, then 30 s (plus jitter): at least a minute."""
+    def test_defaults_wait_at_least_a_minute(self):
+        """Six attempts back off 2, 4, 8, 16, then 30 s before jitter."""
+        out = _settings_in_clean_env()
+        assert out.returncode == 0, out.stderr
+        attempts, factor = out.stdout.split()
+        assert (int(attempts), float(factor)) == (6, 2.0)
+        assert sum(min(2.0 * 2**a, 30.0) for a in range(5)) >= 60
+
+    def test_default_retries_ride_out_failures(self, monkeypatch):
+        from tiny_retriever import tiny_retriever as tr
+
         waits = self._record_sleeps(monkeypatch)
+        failures = tr.MAX_RETRIES - 1
         with aioresponses() as m:
-            for _ in range(5):
+            for _ in range(failures):
                 m.get(self.URL, status=502)
             m.get(self.URL, body="ok")
             assert fetch(self.URL, "text") == "ok"
-        backoffs = [w for w in waits if w > 0]
-        assert len(backoffs) == 5
-        for attempt, wait in enumerate(backoffs):
-            base = min(2.0 * 2**attempt, 30.0)
+        assert len(waits) == failures
+        for attempt, wait in enumerate(waits):
+            base = min(tr.BACKOFF_FACTOR * 2**attempt, 30.0)
             assert base <= wait <= 1.5 * base
-        assert sum(backoffs) >= 60
 
     def test_gives_up_after_max_retries(self, monkeypatch):
+        from tiny_retriever import tiny_retriever as tr
+
         self._record_sleeps(monkeypatch)
         with aioresponses() as m:
-            for _ in range(6):
+            for _ in range(tr.MAX_RETRIES):
                 m.get(self.URL, status=502)
             m.get(self.URL, body="ok")
             with pytest.raises(ServiceError):
                 fetch(self.URL, "text")
+            assert sum(len(calls) for calls in m.requests.values()) == tr.MAX_RETRIES
 
     def test_env_overrides_retry_defaults(self):
-        import os
-        import subprocess
-        import sys
-
-        code = "import tiny_retriever.tiny_retriever as t; print(t.MAX_RETRIES, t.BACKOFF_FACTOR)"
-        env = {**os.environ, "MAX_RETRIES": "2", "BACKOFF_FACTOR": "0.25"}
-        out = subprocess.run(
-            [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
-        )
+        out = _settings_in_clean_env(MAX_RETRIES="2", BACKOFF_FACTOR="0.25")
+        assert out.returncode == 0, out.stderr
         assert out.stdout.split() == ["2", "0.25"]
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("MAX_RETRIES", "0"),
+            ("MAX_RETRIES", "-1"),
+            ("MAX_RETRIES", "2.5"),
+            ("MAX_RETRIES", ""),
+            ("BACKOFF_FACTOR", "bad"),
+            ("BACKOFF_FACTOR", "-1"),
+            ("BACKOFF_FACTOR", "nan"),
+            ("BACKOFF_FACTOR", "inf"),
+        ],
+    )
+    def test_unusable_env_settings_name_the_variable(self, name, value):
+        out = _settings_in_clean_env(**{name: value})
+        assert out.returncode != 0
+        assert f"Given {name} environment variable" in out.stderr
+
+    @pytest.mark.parametrize("retries", [0, -1])
+    def test_fewer_than_one_attempt_is_rejected(self, retries, tmp_path):
+        from tiny_retriever.exceptions import InputValueError
+
+        with pytest.raises(InputValueError, match="Given retries"):
+            fetch(self.URL, "text", retries=retries)
+        with pytest.raises(InputValueError, match="Given retries"):
+            download(self.URL, tmp_path / "f.bin", retries=retries)
+        with pytest.raises(InputValueError, match="Given retries"):
+            check_downloads(self.URL, tmp_path / "f.bin", retries=retries)

@@ -7,6 +7,7 @@ import atexit
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import random
 from collections.abc import Iterable, Sequence
@@ -68,10 +69,28 @@ MAX_CONCURRENT_CALLS = int(os.getenv("MAX_CONCURRENT_CALLS", "10"))
 CHUNK_SIZE = 1024 * 1024  # Default chunk size (1 MB)
 MAX_HOSTS = 4  # Maximum connections to a single host (rate-limited service)
 TIMEOUT = 2 * 60  # Per-request timeout for in seconds (2 minutes)
+
+
+def _env_setting(name: str, default: float, *, minimum: float, integer: bool = False) -> float:
+    """Read a numeric setting from the environment, naming it when the value is unusable."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw) if integer else float(raw)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and value >= minimum):
+        kind = "an integer" if integer else "a finite number"
+        msg = f"{name} environment variable ({raw!r})"
+        raise InputValueError(msg, [f"{kind} >= {minimum:g}"])
+    return value
+
+
 # Attempts per request and the first backoff in seconds (doubling, capped at 30 s):
 # the defaults wait about 60 to 90 s in all, enough to ride out a short outage.
-MAX_RETRIES = int(os.getenv("MAX_RETRIES", "6"))
-BACKOFF_FACTOR = float(os.getenv("BACKOFF_FACTOR", "2.0"))
+MAX_RETRIES = int(_env_setting("MAX_RETRIES", 6, minimum=1, integer=True))
+BACKOFF_FACTOR = _env_setting("BACKOFF_FACTOR", 2.0, minimum=0)
 
 
 _HANDLED_EXCEPTIONS = (
@@ -97,6 +116,13 @@ async def _backoff_sleep(
     timeout = min(factor * (2.0**attempt), maximum)
     timeout += random.uniform(0, timeout * 0.5)  # noqa: S311
     await asyncio.sleep(timeout)
+
+
+def _check_retries(retries: int) -> None:
+    """Reject attempt counts below one, which would skip every request."""
+    if retries < 1:
+        msg = f"retries ({retries})"
+        raise InputValueError(msg, ["an integer >= 1"])
 
 
 async def _try_once(coro: Coroutine[Any, Any, T]) -> tuple[T, None] | tuple[None, Exception]:
@@ -391,9 +417,12 @@ def download(
     ------
     InputTypeError
         If urls and file_paths are not lists of the same size.
+    InputValueError
+        If ``retries`` is less than 1.
     ServiceError
         If the request fails or response cannot be processed.
     """
+    _check_retries(retries)
     file_paths = [file_paths] if isinstance(file_paths, (str, Path)) else list(file_paths)
     file_paths = [Path(filepath) for filepath in file_paths]
     urls = [urls] if isinstance(urls, (str, URL)) else list(urls)
@@ -459,7 +488,10 @@ def check_downloads(
     ------
     InputTypeError
         If ``urls`` and ``file_paths`` are not lists of the same size.
+    InputValueError
+        If ``retries`` is less than 1.
     """
+    _check_retries(retries)
     file_paths = [file_paths] if isinstance(file_paths, (str, Path)) else list(file_paths)
     file_paths = [Path(fp) for fp in file_paths]
     urls = [urls] if isinstance(urls, (str, URL)) else list(urls)
@@ -736,9 +768,11 @@ def fetch(
     InputValueError
         If request_method is not ``get`` or ``post``
         If return_type is not ``text``, ``json``, or ``binary``
+        If ``retries`` is less than 1
     ServiceError
         If the request fails or response cannot be processed when ``raise_status=True``
     """
+    _check_retries(retries)
     if request_method not in ("get", "post"):
         msg = "request_method"
         raise InputValueError(msg, ("get", "post"))
