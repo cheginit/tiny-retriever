@@ -10,6 +10,7 @@ import json
 import math
 import os
 import random
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from functools import partial
 from inspect import signature
@@ -278,21 +279,30 @@ def _run_in_event_loop(coro: Coroutine[Any, Any, T]) -> T:
     return asyncio.run_coroutine_threadsafe(coro, handler.loop).result()
 
 
+def _host_slots(limit_per_host: int) -> defaultdict[str | None, asyncio.Semaphore]:
+    """Create one semaphore per host, each allowing ``limit_per_host`` requests at a time."""
+    return defaultdict(partial(asyncio.Semaphore, limit_per_host))
+
+
 async def _with_retries(
     attempt: Callable[[], Awaitable[T]],
     url: StrOrURL,
+    slots: defaultdict[str | None, asyncio.Semaphore],
     retries: int,
     timeout: float,
     raise_status: bool,
 ) -> T | None:
     """Run ``attempt`` up to ``retries`` times while it fails transiently.
 
-    The last failure raises ``ServiceError``, or returns ``None`` when
-    ``raise_status`` is False.
+    Each attempt waits for a free slot of its host first, so its timeout
+    does not include the wait. The last failure raises ``ServiceError``,
+    or returns ``None`` when ``raise_status`` is False.
     """
+    slot = slots[URL(url).host]
     for n in range(retries):
         try:
-            return await attempt()
+            async with slot:
+                return await attempt()
         except _HANDLED_EXCEPTIONS as ex:
             error = ex
         if n < retries - 1 and _is_retryable(error):
@@ -330,12 +340,14 @@ async def _filesize_session(
         connect=60,  # 60 seconds to establish connection
         sock_read=300,  # 5 minutes for socket read timeout
     )
+    slots = _host_slots(limit_per_host)
     async with _client_session(limit_per_host, ssl) as session:
         sizes = await asyncio.gather(
             *(
                 _with_retries(
                     partial(_get_filesize_once, session, url, client_timeout),
                     url,
+                    slots,
                     retries,
                     timeout,
                     raise_status=False,
@@ -362,12 +374,14 @@ async def _download_session(
         connect=60,  # 60 seconds to establish connection
         sock_read=300,  # 5 minutes for socket read timeout
     )
+    slots = _host_slots(limit_per_host)
     async with _client_session(limit_per_host, ssl) as session:
         await asyncio.gather(
             *(
                 _with_retries(
                     partial(_stream_file_once, session, url, filepath, chunk_size, client_timeout),
                     url,
+                    slots,
                     retries,
                     timeout,
                     raise_status,
@@ -404,7 +418,8 @@ def download(
     limit_per_host : int, optional
         Maximum number of concurrent connections per host, by default 4.
     timeout : int, optional
-        Request timeout in seconds, by default 10 minutes.
+        Request timeout in seconds, counted once the request gets one of its
+        host's ``limit_per_host`` slots, by default 10 minutes.
     ssl : bool or ssl.SSLContext, optional
         SSL configuration for the requests, by default True.
     raise_status : bool, optional
@@ -474,7 +489,8 @@ def check_downloads(
     limit_per_host : int, optional
         Maximum number of concurrent connections per host, by default 4.
     timeout : float, optional
-        Request timeout in seconds, by default 10 minutes.
+        Request timeout in seconds, counted once the request gets one of its
+        host's ``limit_per_host`` slots, by default 10 minutes.
     ssl : bool or ssl.SSLContext, optional
         SSL configuration for the requests, by default True.
     retries : int, optional
@@ -618,6 +634,7 @@ async def _batch_request(
     """Execute multiple HTTP requests in parallel."""
     no_kwargs: dict[str, Any] = {}
     kwargs_list = [no_kwargs] * len(urls) if request_kwargs is None else request_kwargs
+    slots = _host_slots(limit_per_host)
     async with _client_session(limit_per_host, ssl) as session:
         return await asyncio.gather(  # pyright: ignore[reportReturnType]
             *(
@@ -632,6 +649,7 @@ async def _batch_request(
                         **kwargs,
                     ),
                     url,
+                    slots,
                     retries,
                     timeout,
                     raise_status,
@@ -710,7 +728,8 @@ def fetch(
     limit_per_host : int, optional
         Maximum number of concurrent connections per host, by default 4
     timeout : int, optional
-        Request timeout in seconds, by default 2 minutes.
+        Request timeout in seconds, counted once the request gets one of its
+        host's ``limit_per_host`` slots, by default 2 minutes.
     ssl : bool or ssl.SSLContext, optional
         SSL configuration for the requests, by default True.
     raise_status : bool, optional

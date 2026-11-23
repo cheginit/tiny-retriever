@@ -91,6 +91,17 @@ class TestTimeouts:
         assert server.hits["hang"] == 1
 
 
+class TestQueuing:
+    def test_timeout_starts_once_a_host_slot_is_free(self, server):
+        async def slow(request):
+            await asyncio.sleep(0.1)
+            return web.Response(text="ok")
+
+        server.handlers["slow"] = slow
+        urls = [server.url("slow")] * 16
+        assert fetch(urls, "text", limit_per_host=2, timeout=0.5) == ["ok"] * 16
+
+
 class TestPermanentErrors:
     def test_local_file_error_is_raised_as_is(self, server, tmp_path, monkeypatch, backoffs):
         def disk_full(*_args, **_kwargs):
