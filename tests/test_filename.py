@@ -131,12 +131,18 @@ def test_generate_filename_with_param_pairs():
         (("https://e.com/a", {}, "b"), ("https://e.com/ab", {}, None)),
         (("https://e.com/a", {"x": "1"}, None), ("https://e.com/a?x=1", {}, "x=1")),
         (("https://e.com/a", {"x": "1"}, None), ("https://e.com/a", {}, {"x": "1"})),
+        (("https://e.com/a%2Fb", {}, None), ("https://e.com/a/b", {}, None)),
     ],
 )
 def test_generate_filename_keeps_fields_apart(first, second):
     """Text moved from one field into its neighbor names a different file."""
     names = [unique_filename(u, params=p, data=d) for u, p, d in (first, second)]
     assert names[0] != names[1]
+
+
+def test_generate_filename_names_one_request_once():
+    """Spellings of one request URL share a name."""
+    assert unique_filename("https://e.com/a b") == unique_filename("https://e.com/a%20b")
 
 
 def test_generate_filename_ignores_key_order():
