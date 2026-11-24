@@ -16,6 +16,7 @@ import secrets
 import sys
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -46,7 +47,7 @@ from aiohttp import (
     ServerFingerprintMismatch,
     TCPConnector,
 )
-from multidict import MultiDict
+from multidict import CIMultiDict, MultiDict
 from yarl import URL
 
 from tiny_retriever.exceptions import InputTypeError, InputValueError, ServiceError
@@ -75,7 +76,41 @@ if TYPE_CHECKING:
 
     T = TypeVar("T")
 
-__all__ = ["check_downloads", "download", "fetch", "unique_filename"]
+__all__ = [
+    "Response",
+    "check_downloads",
+    "download",
+    "fetch",
+    "fetch_response",
+    "unique_filename",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class Response:
+    """A parsed HTTP response with status, headers, and body exposed.
+
+    Returned by :func:`fetch_response`. Unlike :func:`fetch`, this object
+    carries the response **regardless of HTTP status** so the caller can
+    distinguish 4xx, 429, and 5xx errors and inspect headers such as
+    ``ETag``, ``Last-Modified``, or ``Retry-After``.
+
+    Parameters
+    ----------
+    data : Any
+        Parsed body (``str``, ``dict``, or ``bytes`` depending on the
+        ``return_type`` argument). ``None`` when the body could not be
+        parsed (typical for 204/304 responses or non-JSON 4xx pages).
+    status : int
+        HTTP status code from the final attempt.
+    headers : multidict.CIMultiDict[str]
+        Case-insensitive copy of the response headers.
+    """
+
+    data: Any
+    status: int
+    headers: CIMultiDict[str]
+
 
 CHUNK_SIZE = 1024 * 1024  # Default chunk size (1 MB)
 MAX_HOSTS = 4  # Maximum connections to a single host (rate-limited service)
@@ -157,6 +192,11 @@ def _is_retryable(exc: Exception, method: RequestMethod = "get") -> bool:
         exc.__cause__, asyncio.TimeoutError
     )
     return _is_transient(exc) and not timed_out
+
+
+def _is_retryable_status(status: int, method: RequestMethod = "get") -> bool:
+    """Status-code variant of :func:`_is_retryable` for use without an exception."""
+    return status == 429 or (status >= 500 and method != "post")
 
 
 def _retry_after_seconds(
@@ -1045,6 +1085,213 @@ def fetch(
                 retries=retries,
             )
         )
+    if isinstance(urls, (str, URL)):
+        return resp[0]
+    return resp
+
+
+async def _fetch_response_once(
+    session: ClientSession,
+    method: RequestMethod,
+    url: StrOrURL,
+    response_handler: _ResponseHandler,
+    timeout: float,
+    **kwargs: Any,
+) -> Response:
+    """Single attempt that returns a Response regardless of HTTP status.
+
+    Body parsing failures (``ValueError`` from ``r.json()`` on a non-JSON
+    error page, ``UnicodeDecodeError`` on a malformed text body) are
+    swallowed and yield ``data=None`` — the status and headers are still
+    surfaced so the caller can act on them. Network-level failures
+    (connection drops mid-read, DNS errors, timeouts) are not swallowed
+    and propagate to the retry layer.
+    """
+    async with session.request(method, url, timeout=ClientTimeout(timeout), **kwargs) as response:
+        try:
+            body: Any = await response_handler(response)
+        except (UnicodeDecodeError, ValueError):
+            body = None
+        return Response(
+            data=body,
+            status=response.status,
+            headers=CIMultiDict(response.headers),
+        )
+
+
+async def _fetch_response(
+    session: ClientSession,
+    method: RequestMethod,
+    url: StrOrURL,
+    response_handler: _ResponseHandler,
+    timeout: float,
+    retries: int,
+    **kwargs: Any,
+) -> Response:
+    """Make a request with retries; return the final ``Response`` regardless of status.
+
+    Retries on retryable HTTP statuses (429, and 5xx except for POST) — honoring the server's
+    ``Retry-After`` header — and on retryable network exceptions. Network
+    errors that survive all retries are wrapped in :class:`ServiceError`.
+    """
+    for attempt in range(retries):
+        try:
+            resp = await _fetch_response_once(
+                session, method, url, response_handler, timeout, **kwargs
+            )
+        except _HANDLED_EXCEPTIONS as ex:
+            if attempt < retries - 1 and _is_retryable(ex, method):
+                await _backoff_sleep(attempt, exc=ex)
+                continue
+            raise ServiceError(str(ex), str(url)) from ex
+        if attempt < retries - 1 and _is_retryable_status(resp.status, method):
+            await _backoff_sleep(attempt, headers=resp.headers)
+            continue
+        return resp
+    msg = "unreachable: retry loop exited without returning or raising"
+    raise RuntimeError(msg)  # pragma: no cover
+
+
+async def _batch_response(
+    urls: list[StrOrURL],
+    method: RequestMethod,
+    response_handler: _ResponseHandler,
+    limit_per_host: int,
+    timeout: float,
+    ssl: bool | SSLContext,
+    request_kwargs: list[dict[str, Any]] | None,
+    retries: int = MAX_RETRIES,
+) -> list[Response]:
+    """Execute multiple requests concurrently, returning ``Response`` objects."""
+    connector = TCPConnector(limit_per_host=limit_per_host, limit=MAX_CONCURRENT_CALLS, ssl=ssl)
+    async with ClientSession(
+        connector=connector,
+        loop=_get_loop_handler().loop,
+        json_serialize=_json_serialize,
+        trust_env=True,
+        # NOTE: deliberately no raise_for_status — fetch_response surfaces
+        # all statuses to the caller.
+        fallback_charset_resolver=lambda r, _: r.charset or "latin1",
+    ) as session:
+        if request_kwargs is None:
+            tasks = [
+                asyncio.create_task(
+                    _fetch_response(session, method, url, response_handler, timeout, retries)
+                )
+                for url in urls
+            ]
+        else:
+            tasks = [
+                asyncio.create_task(
+                    _fetch_response(
+                        session,
+                        method,
+                        url,
+                        response_handler,
+                        timeout,
+                        retries,
+                        **kwargs,
+                    )
+                )
+                for url, kwargs in zip(urls, request_kwargs, strict=False)
+            ]
+        return await asyncio.gather(*tasks)
+
+
+def fetch_response(
+    urls: StrOrURL | Iterable[StrOrURL],
+    return_type: ReturnType,
+    *,
+    request_method: RequestMethod = "get",
+    request_kwargs: dict[str, Any] | Iterable[dict[str, Any]] | None = None,
+    limit_per_host: int = MAX_HOSTS,
+    timeout: float = TIMEOUT,
+    ssl: bool | SSLContext = True,
+    retries: int = MAX_RETRIES,
+) -> Response | list[Response]:
+    """Fetch URL(s) and return :class:`Response` objects with status and headers.
+
+    Unlike :func:`fetch`, ``fetch_response`` does **not** raise on HTTP
+    error status codes. The :class:`Response` object is returned regardless
+    of status; the caller decides what to do based on ``response.status``.
+    Retries are still applied to network errors and to retryable statuses
+    (5xx, 429) — ``Retry-After`` headers are honored when present.
+
+    Network errors (DNS, OS, timeout) that survive all retries are raised
+    as :class:`ServiceError`.
+
+    Parameters
+    ----------
+    urls : str or list of str
+        URL(s) to fetch.
+    return_type : {"text", "json", "binary"}
+        Body parser. Parse failures yield ``Response.data = None`` (status
+        and headers are still populated).
+    request_method : {"get", "post"}, optional
+        HTTP method, by default ``"get"``.
+    request_kwargs : dict or list of dict, optional
+        Per-request kwargs (e.g. ``{"params": ..., "headers": ..., "json": ...}``).
+        When given as a list, must match the length of ``urls``.
+    limit_per_host : int, optional
+        Maximum concurrent connections per host, by default 4.
+    timeout : float, optional
+        Per-request timeout in seconds, by default 120.
+    ssl : bool or ssl.SSLContext, optional
+        SSL configuration, by default ``True``.
+    retries : int, optional
+        Number of retry attempts for transient failures, by default 3.
+
+    Returns
+    -------
+    Response or list of Response
+        A single :class:`Response` for a single-URL input, otherwise a list.
+
+    Raises
+    ------
+    InputTypeError
+        If ``urls`` is not a str/iterable, or ``request_kwargs`` length
+        does not match ``urls``.
+    InputValueError
+        If ``request_method`` is not ``"get"``/``"post"`` or
+        ``return_type`` is not one of the accepted values.
+    ServiceError
+        If a network-level failure survives all retry attempts.
+    """
+    if request_method not in ("get", "post"):
+        msg = "request_method"
+        raise InputValueError(msg, ("get", "post"))
+
+    handlers: dict[ReturnType, _ResponseHandler] = {  # pyright: ignore[reportAssignmentType]
+        "text": lambda r: r.text(),
+        "json": lambda r: r.json(),
+        "binary": lambda r: r.read(),
+    }
+
+    if return_type not in handlers:
+        msg = "return_type"
+        raise InputValueError(msg, tuple(handlers))
+
+    url_list, kwargs_list = _check_url_kwargs(urls, request_kwargs)
+
+    if kwargs_list is not None:
+        valid_kwds = signature(ClientSession._request)  # pyright: ignore[reportPrivateUsage]
+        not_found = [p for kwds in kwargs_list for p in kwds if p not in valid_kwds.parameters]
+        if not_found:
+            invalids = f"request_kwds ({', '.join(not_found)})"
+            raise InputValueError(invalids, list(valid_kwds.parameters))
+
+    resp = _run_in_event_loop(
+        _batch_response(
+            url_list,
+            request_method,
+            handlers[return_type],
+            limit_per_host=limit_per_host,
+            timeout=timeout,
+            ssl=ssl,
+            request_kwargs=kwargs_list,
+            retries=retries,
+        )
+    )
     if isinstance(urls, (str, URL)):
         return resp[0]
     return resp

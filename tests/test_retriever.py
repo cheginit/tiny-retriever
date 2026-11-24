@@ -851,6 +851,139 @@ def test_readme_imports_work():
         exec(line, {})
 
 
+class TestFetchResponse:
+    @pytest.fixture(autouse=True)
+    def _no_backoff(self, monkeypatch):
+        async def _noop(*_args, **_kwargs):
+            pass
+
+        monkeypatch.setattr("tiny_retriever.tiny_retriever._backoff_sleep", _noop)
+
+    def test_single_url_returns_response(self):
+        from tiny_retriever import Response, fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/api", payload={"ok": True}, headers={"ETag": "abc"})
+            result = fetch_response("http://example.com/api", "json")
+            assert isinstance(result, Response)
+            assert result.status == 200
+            assert result.data == {"ok": True}
+            assert result.headers["ETag"] == "abc"
+
+    def test_list_of_urls_returns_list_of_response(self):
+        from tiny_retriever import Response, fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/a", payload={"a": 1})
+            m.get("http://example.com/b", payload={"b": 2})
+            result = fetch_response(["http://example.com/a", "http://example.com/b"], "json")
+            assert isinstance(result, list)
+            assert len(result) == 2
+            assert all(isinstance(r, Response) for r in result)
+            assert result[0].data == {"a": 1}
+            assert result[1].data == {"b": 2}
+
+    def test_404_does_not_raise(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/api", status=404, payload={"error": "not found"})
+            result = fetch_response("http://example.com/api", "json")
+            assert result.status == 404
+            assert result.data == {"error": "not found"}
+
+    def test_500_retries_then_returns_final(self):
+        # Three 500s in a row → final Response returned with status 500.
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/api", status=500)
+            m.get("http://example.com/api", status=500)
+            m.get("http://example.com/api", status=500)
+            result = fetch_response("http://example.com/api", "json", retries=3)
+            assert result.status == 500
+
+    def test_500_then_200_returns_200(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/api", status=500)
+            m.get("http://example.com/api", payload={"ok": True})
+            result = fetch_response("http://example.com/api", "json", retries=2)
+            assert result.status == 200
+            assert result.data == {"ok": True}
+
+    def test_post_500_is_returned_without_retry(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.post("http://example.com/api", status=500)
+            m.post("http://example.com/api", payload={"ok": True})
+            result = fetch_response("http://example.com/api", "json", request_method="post")
+            assert result.status == 500
+            assert sum(len(calls) for calls in m.requests.values()) == 1
+
+    def test_429_is_retried(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/api", status=429, headers={"Retry-After": "1"})
+            m.get("http://example.com/api", payload={"ok": True})
+            result = fetch_response("http://example.com/api", "json", retries=2)
+            assert result.status == 200
+
+    def test_network_error_raises_service_error(self):
+        from tiny_retriever import fetch_response
+        from tiny_retriever.exceptions import ServiceError
+
+        with aioresponses() as m:
+            m.get(
+                "http://example.com/api",
+                exception=OSError("connection failed"),
+            )
+            with pytest.raises((ServiceError, OSError)):
+                fetch_response("http://example.com/api", "json", retries=1)
+
+    def test_etag_and_last_modified_surfaced(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.get(
+                "http://example.com/api",
+                payload={"ok": True},
+                headers={
+                    "ETag": 'W/"v1"',
+                    "Last-Modified": "Mon, 01 Jan 2026 00:00:00 GMT",
+                },
+            )
+            result = fetch_response("http://example.com/api", "json")
+            assert result.headers.get("ETag") == 'W/"v1"'
+            assert result.headers.get("Last-Modified") == "Mon, 01 Jan 2026 00:00:00 GMT"
+
+    def test_post_with_json_body(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.post("http://example.com/api", payload={"acked": True})
+            result = fetch_response(
+                "http://example.com/api",
+                "json",
+                request_method="post",
+                request_kwargs={"json": {"q": "test"}},
+            )
+            assert result.status == 200
+            assert result.data == {"acked": True}
+
+    def test_unparseable_json_yields_none_data(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/api", status=503, body="<html>503</html>")
+            result = fetch_response("http://example.com/api", "json", retries=1)
+            assert result.status == 503
+            assert result.data is None
+
+
 class TestRetryAfterAndIsRetryable:
     def test_is_retryable_includes_429(self):
         from aiohttp import ClientResponseError, RequestInfo

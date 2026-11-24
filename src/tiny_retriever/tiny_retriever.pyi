@@ -1,5 +1,8 @@
+from dataclasses import dataclass
 from typing import overload, Literal, TYPE_CHECKING, TypeVar, Any
 from collections.abc import Iterable
+
+from multidict import CIMultiDict
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -11,6 +14,13 @@ if TYPE_CHECKING:
     ResponseT = TypeVar("ResponseT", str, bytes, dict[str, Any])
     ReturnType = Literal["text", "json", "binary"]
     RequestMethod = Literal["get", "post"]
+
+
+@dataclass(frozen=True, slots=True)
+class Response:
+    data: Any
+    status: int
+    headers: CIMultiDict[str]
 
 def download(
     urls: StrOrURL | Sequence[StrOrURL],
@@ -211,3 +221,30 @@ def fetch(
     raise_status: Literal[True] = True,
     retries: int = ...,
 ) -> list[bytes]: ...
+
+
+@overload
+def fetch_response(
+    urls: StrOrURL,
+    return_type: ReturnType,
+    *,
+    request_method: RequestMethod = "get",
+    request_kwargs: dict[str, Any] | None = None,
+    limit_per_host: int = ...,
+    timeout: float = ...,
+    ssl: bool | SSLContext = ...,
+    retries: int = ...,
+) -> Response: ...
+
+@overload
+def fetch_response(
+    urls: Iterable[StrOrURL],
+    return_type: ReturnType,
+    *,
+    request_method: RequestMethod = "get",
+    request_kwargs: Iterable[dict[str, Any]] | None = None,
+    limit_per_host: int = ...,
+    timeout: float = ...,
+    ssl: bool | SSLContext = ...,
+    retries: int = ...,
+) -> list[Response]: ...
