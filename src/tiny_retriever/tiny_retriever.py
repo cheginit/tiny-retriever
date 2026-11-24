@@ -81,7 +81,7 @@ TIMEOUT = 2 * 60  # Per-request timeout for in seconds (2 minutes)
 
 
 def _env_setting(name: str, default: float, *, minimum: float, integer: bool = False) -> float:
-    """Read a numeric setting from the environment, naming it when the value is unusable."""
+    """Read a numeric setting from the environment, warning and using the default when unusable."""
     raw = os.getenv(name)
     if raw is None:
         return default
@@ -89,11 +89,18 @@ def _env_setting(name: str, default: float, *, minimum: float, integer: bool = F
         value = int(raw) if integer else float(raw)
     except ValueError:
         value = math.nan
-    if not (math.isfinite(value) and value >= minimum):
-        kind = "an integer" if integer else "a finite number"
-        msg = f"{name} environment variable ({raw!r})"
-        raise InputValueError(msg, [f"{kind} >= {minimum:g}"])
-    return value
+    if math.isfinite(value) and value >= minimum:
+        return value
+    kind = "an integer" if integer else "a finite number"
+    _logger.warning(
+        "Ignoring the %s environment variable (%r): expected %s >= %g; using %g.",
+        name,
+        raw,
+        kind,
+        minimum,
+        default,
+    )
+    return default
 
 
 # Attempts per request and the first backoff in seconds (doubling, capped at 30 s).

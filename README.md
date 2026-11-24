@@ -199,9 +199,10 @@ TinyRetriever can be configured through environment variables and function param
     connect or to receive its next chunk of data
 - Default connections per host: 4, and `limit_per_host=0` sets no per-host limit
 
-The environment variables are read once, when `tiny_retriever` is first imported. A
-request that still fails with a transient error (5xx, timeout, connection) raises
-`ServiceError` saying to try again later.
+The environment variables are read once, when `tiny_retriever` is first imported, and an
+unusable value logs a warning and falls back to the default. A request that still fails
+with a transient error (5xx, timeout, connection) raises `ServiceError` saying to try
+again later.
 
 ## Contributing
 

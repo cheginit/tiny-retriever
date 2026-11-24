@@ -700,7 +700,7 @@ def _settings_in_clean_env(**env_vars):
         for k, v in os.environ.items()
         if k not in ("MAX_RETRIES", "BACKOFF_FACTOR", "MAX_CONCURRENT_CALLS")
     }
-    code = "import tiny_retriever.tiny_retriever as t; print(t.MAX_RETRIES, t.BACKOFF_FACTOR)"
+    code = "import tiny_retriever.tiny_retriever as t; print(t.MAX_RETRIES, t.BACKOFF_FACTOR, t.MAX_CONCURRENT_CALLS)"
     return subprocess.run(
         [sys.executable, "-c", code],
         env={**env, **env_vars},
@@ -738,8 +738,7 @@ class TestRetryWindow:
         """Three attempts back off 0.5 then 1 s before jitter, then the error surfaces."""
         out = _settings_in_clean_env()
         assert out.returncode == 0, out.stderr
-        attempts, factor = out.stdout.split()
-        assert (int(attempts), float(factor)) == (3, 0.5)
+        assert out.stdout.split() == ["3", "0.5", "10"]
 
     def test_default_retries_ride_out_failures(self, monkeypatch):
         from tiny_retriever import tiny_retriever as tr
@@ -780,7 +779,7 @@ class TestRetryWindow:
     def test_env_overrides_retry_defaults(self):
         out = _settings_in_clean_env(MAX_RETRIES="2", BACKOFF_FACTOR="0.25")
         assert out.returncode == 0, out.stderr
-        assert out.stdout.split() == ["2", "0.25"]
+        assert out.stdout.split() == ["2", "0.25", "10"]
 
     @pytest.mark.parametrize(
         ("name", "value"),
@@ -797,10 +796,11 @@ class TestRetryWindow:
             ("MAX_CONCURRENT_CALLS", "0"),
         ],
     )
-    def test_unusable_env_settings_name_the_variable(self, name, value):
+    def test_unusable_env_settings_warn_and_use_the_default(self, name, value):
         out = _settings_in_clean_env(**{name: value})
-        assert out.returncode != 0
-        assert f"Given {name} environment variable" in out.stderr
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.split() == ["3", "0.5", "10"]
+        assert f"Ignoring the {name} environment variable ({value!r})" in out.stderr
 
     @pytest.mark.parametrize("retries", [0, -1])
     def test_fewer_than_one_attempt_is_rejected(self, retries, tmp_path):
