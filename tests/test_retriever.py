@@ -798,11 +798,17 @@ class TestRetryWindow:
         assert out.returncode == 0, out.stderr
         assert out.stdout.split() == ["2", "0.25", "10"]
 
+    def test_env_accepts_a_huge_integer(self):
+        out = _settings_in_clean_env(MAX_CONCURRENT_CALLS="9" * 400)
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.split() == ["3", "0.5", "9" * 400]
+
     @pytest.mark.parametrize(
         ("name", "value"),
         [
             ("MAX_RETRIES", "0"),
             ("MAX_RETRIES", "-1"),
+            ("MAX_RETRIES", "-" + "9" * 400),
             ("MAX_RETRIES", "2.5"),
             ("MAX_RETRIES", ""),
             ("BACKOFF_FACTOR", "bad"),

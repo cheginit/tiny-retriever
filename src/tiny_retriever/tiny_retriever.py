@@ -89,7 +89,8 @@ def _env_setting(name: str, default: float, *, minimum: float, integer: bool = F
         value = int(raw) if integer else float(raw)
     except ValueError:
         value = math.nan
-    if math.isfinite(value) and value >= minimum:
+    # An int is finite however large, and math.isfinite would overflow converting it.
+    if (isinstance(value, int) or math.isfinite(value)) and value >= minimum:
         return value
     kind = "an integer" if integer else "a finite number"
     _logger.warning(
