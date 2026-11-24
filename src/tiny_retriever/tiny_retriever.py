@@ -15,7 +15,9 @@ import random
 import secrets
 import sys
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import partial
 from inspect import signature
 from pathlib import Path
@@ -137,7 +139,7 @@ def _local_file_ops() -> Iterator[None]:
 def _is_transient(exc: Exception) -> bool:
     """Check if a failure is likely temporary, so trying again later may work."""
     if isinstance(exc, ClientResponseError):
-        return exc.status >= 500
+        return exc.status == 429 or exc.status >= 500
     if isinstance(exc, (ClientSSLError, ServerFingerprintMismatch)):
         return False
     return isinstance(exc, (ClientConnectionError, ClientPayloadError, asyncio.TimeoutError))
@@ -157,10 +159,55 @@ def _is_retryable(exc: Exception, method: RequestMethod = "get") -> bool:
     return _is_transient(exc) and not timed_out
 
 
+def _retry_after_seconds(
+    *,
+    exc: Exception | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> float | None:
+    """Extract a ``Retry-After`` value (in seconds) from headers or an exception.
+
+    The header may be either an integer number of seconds or an HTTP-date
+    per RFC 7231. Returns ``None`` when neither source carries the header
+    or the value cannot be parsed.
+    """
+    raw: str | None = None
+    if headers is not None:
+        raw = headers.get("Retry-After")
+    if raw is None and exc is not None:
+        exc_headers = getattr(exc, "headers", None)
+        if exc_headers is not None:
+            raw = exc_headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    try:
+        target = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    return max((target - datetime.now(timezone.utc)).total_seconds(), 0.0)
+
+
 async def _backoff_sleep(
-    attempt: int, factor: float = BACKOFF_FACTOR, maximum: float = 30.0
+    attempt: int,
+    factor: float = BACKOFF_FACTOR,
+    maximum: float = 30.0,
+    *,
+    exc: Exception | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> None:
-    """Sleep with exponential backoff and jitter."""
+    """Sleep before retrying.
+
+    When the server provides a ``Retry-After`` header (via ``exc`` or
+    ``headers``), honor it verbatim — no jitter, no cap. Otherwise, sleep
+    with exponential backoff plus jitter, capped at ``maximum`` seconds.
+    """
+    retry_after = _retry_after_seconds(exc=exc, headers=headers)
+    if retry_after is not None:
+        await asyncio.sleep(retry_after)
+        return
     timeout = min(factor * (2.0**attempt), maximum)
     timeout += random.uniform(0, timeout * 0.5)  # noqa: S311
     await asyncio.sleep(timeout)
@@ -452,7 +499,7 @@ async def _with_retries(
         except _HANDLED_EXCEPTIONS as ex:
             error = ex
         if n < retries - 1 and _is_retryable(error, method):
-            await _backoff_sleep(n)
+            await _backoff_sleep(n, exc=error)
             continue
         service_error = _service_error(error, url, n + 1, timeout)
         if raise_status:

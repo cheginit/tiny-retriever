@@ -849,3 +849,74 @@ def test_readme_imports_work():
     assert imports
     for line in imports:
         exec(line, {})
+
+
+class TestRetryAfterAndIsRetryable:
+    def test_is_retryable_includes_429(self):
+        from aiohttp import ClientResponseError, RequestInfo
+        from yarl import URL as YURL
+
+        from tiny_retriever.tiny_retriever import _is_retryable
+
+        request_info = RequestInfo(
+            url=YURL("http://example.com/"),
+            method="GET",
+            headers={},
+            real_url=YURL("http://example.com/"),
+        )
+        exc = ClientResponseError(request_info=request_info, history=(), status=429)
+        assert _is_retryable(exc) is True
+
+    def test_is_retryable_excludes_404(self):
+        from aiohttp import ClientResponseError, RequestInfo
+        from yarl import URL as YURL
+
+        from tiny_retriever.tiny_retriever import _is_retryable
+
+        request_info = RequestInfo(
+            url=YURL("http://example.com/"),
+            method="GET",
+            headers={},
+            real_url=YURL("http://example.com/"),
+        )
+        exc = ClientResponseError(request_info=request_info, history=(), status=404)
+        assert _is_retryable(exc) is False
+
+    def test_retry_after_seconds_integer(self):
+        from tiny_retriever.tiny_retriever import _retry_after_seconds
+
+        assert _retry_after_seconds(headers={"Retry-After": "30"}) == 30.0
+
+    def test_retry_after_seconds_http_date(self):
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+
+        from tiny_retriever.tiny_retriever import _retry_after_seconds
+
+        future = datetime.now(timezone.utc) + timedelta(seconds=120)
+        header_value = format_datetime(future, usegmt=True)
+        result = _retry_after_seconds(headers={"Retry-After": header_value})
+        assert result is not None
+        # Allow a few seconds of slop for clock differences in the test runner.
+        assert 110 <= result <= 130
+
+    def test_retry_after_seconds_returns_none_when_missing(self):
+        from tiny_retriever.tiny_retriever import _retry_after_seconds
+
+        assert _retry_after_seconds(headers={}) is None
+        assert _retry_after_seconds() is None
+
+    def test_retry_after_seconds_invalid_value(self):
+        from tiny_retriever.tiny_retriever import _retry_after_seconds
+
+        assert _retry_after_seconds(headers={"Retry-After": "not-a-number"}) is None
+
+    def test_backoff_sleep_honors_retry_after(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        from tiny_retriever.tiny_retriever import _backoff_sleep
+
+        with patch.object(asyncio, "sleep", new_callable=AsyncMock) as mock_sleep:
+            asyncio.run(_backoff_sleep(0, factor=1.0, headers={"Retry-After": "42"}))
+            mock_sleep.assert_called_once_with(42.0)
