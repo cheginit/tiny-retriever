@@ -143,6 +143,9 @@ def test_generate_filename_keeps_fields_apart(first, second):
 def test_generate_filename_names_one_request_once():
     """Spellings of one request URL share a name."""
     assert unique_filename("https://e.com/a b") == unique_filename("https://e.com/a%20b")
+    assert unique_filename("https://e.com") == unique_filename("https://e.com/")
+    assert unique_filename("https://e.com?x=1") == unique_filename("https://e.com/?x=1")
+    assert unique_filename("https://e.com/a#top") == unique_filename("https://e.com/a")
 
 
 def test_generate_filename_ignores_key_order():

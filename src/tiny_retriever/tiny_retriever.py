@@ -758,8 +758,13 @@ def unique_filename(
     # Sorted by key only, so a key's repeated values keep their order.
     query = sorted(url_obj.query.items(), key=lambda item: item[0])
     hash_input = json.dumps(
-        # The encoded URL, since decoding makes a%2Fb and a/b, two resources, one name.
-        [str(url_obj.with_query(None)), query, data or None],
+        # The request target as sent: encoded, so a%2Fb and a/b stay apart, with the root
+        # path spelled out and no fragment.
+        [
+            str(url_obj.with_query(None).with_path(url_obj.raw_path, encoded=True)),
+            query,
+            data or None,
+        ],
         sort_keys=True,
         separators=(",", ":"),
     )
