@@ -715,6 +715,7 @@ def unique_filename(
     params : dict, multidict.MultiDict, or iterable of (key, value) pairs, optional
         Query parameters for the request, default is ``None``. They are
         added to any query ``url`` already has, as in the request itself.
+        The order of different keys does not change the name.
     data : dict, str, optional
         Data or JSON to include in the hash, default is ``None``.
     prefix : str, optional
@@ -748,15 +749,15 @@ def unique_filename(
                 "dict or multidict.MultiDict, or (key, value) pairs, of str, int, or float values"
             )
             raise InputTypeError(msg, valid) from ex
-    params_str = str(url_obj.query or "")
 
-    if isinstance(data, dict):
-        data_str = json.dumps(data, sort_keys=True, separators=(",", ":"))
-    else:
-        data_str = str(data or "")
-
+    # Sorted by key only, so a key's repeated values keep their order.
+    query = sorted(url_obj.query.items(), key=lambda item: item[0])
+    hash_input = json.dumps(
+        [url_obj.with_query(None).human_repr(), query, data or None],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     prefix_part = prefix or ""
-    hash_input = f"{url_obj.human_repr()}{params_str}{data_str}"
     hash_digest = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
     file_extension = file_extension.lstrip(".")
     file_extension = f".{file_extension}" if file_extension else ""
