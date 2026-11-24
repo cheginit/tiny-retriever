@@ -175,9 +175,10 @@ holds the requested URL.
 All functions retry transient errors (5xx responses, failed or dropped connections,
 cut-off responses) automatically with exponential backoff and jitter. A timeout is
 reported as transient without a retry, since the request already waited the full
-timeout. Other errors, such as 4xx responses and TLS or certificate failures, fail at
-once, and local file errors such as a full disk raise as they are. You can control the
-number of attempts:
+timeout, and so is a 5xx response to a POST request, since the server may have acted on
+it. Other errors, such as 4xx responses and TLS or certificate failures, fail at once,
+and local file errors such as a full disk raise as they are. You can control the number
+of attempts:
 
 ```python
 # Retry up to 5 times on transient errors

@@ -776,6 +776,23 @@ class TestRetryWindow:
             assert sum(len(calls) for calls in m.requests.values()) == 1
         assert "try again later" not in str(err.value)
 
+    def test_post_server_error_is_not_retried(self, monkeypatch):
+        """The server may have acted on a POST, so its 5xx reports at once."""
+        self._record_sleeps(monkeypatch)
+        with aioresponses() as m:
+            m.post(self.URL, status=502)
+            m.post(self.URL, body="ok")
+            with pytest.raises(ServiceError, match=r"1 attempt failed\); try again later"):
+                fetch(self.URL, "text", request_method="post")
+            assert sum(len(calls) for calls in m.requests.values()) == 1
+
+    def test_post_connection_error_is_retried(self, monkeypatch):
+        self._record_sleeps(monkeypatch)
+        with aioresponses() as m:
+            m.post(self.URL, exception=ServerDisconnectedError())
+            m.post(self.URL, body="ok")
+            assert fetch(self.URL, "text", request_method="post") == "ok"
+
     def test_env_overrides_retry_defaults(self):
         out = _settings_in_clean_env(MAX_RETRIES="2", BACKOFF_FACTOR="0.25")
         assert out.returncode == 0, out.stderr

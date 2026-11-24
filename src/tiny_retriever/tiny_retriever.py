@@ -142,11 +142,14 @@ def _is_transient(exc: Exception) -> bool:
     return isinstance(exc, (ClientConnectionError, ClientPayloadError, asyncio.TimeoutError))
 
 
-def _is_retryable(exc: Exception) -> bool:
+def _is_retryable(exc: Exception, method: RequestMethod = "get") -> bool:
     """Check if a failure is worth retrying now.
 
-    Timeouts are not, since each attempt already waited the full timeout.
+    Timeouts are not, since each attempt already waited the full timeout. Nor is
+    a POST's server error, since the server may have acted on the request.
     """
+    if method == "post" and isinstance(exc, ClientResponseError) and exc.status >= 500:
+        return False
     timed_out = isinstance(exc, asyncio.TimeoutError) or isinstance(
         exc.__cause__, asyncio.TimeoutError
     )
@@ -430,6 +433,7 @@ async def _with_retries(
     retries: int,
     timeout: float,
     raise_status: bool,
+    method: RequestMethod = "get",
 ) -> T | None:
     """Run ``attempt`` up to ``retries`` times while it fails transiently.
 
@@ -446,7 +450,7 @@ async def _with_retries(
             raise ex.error from None
         except _HANDLED_EXCEPTIONS as ex:
             error = ex
-        if n < retries - 1 and _is_retryable(error):
+        if n < retries - 1 and _is_retryable(error, method):
             await _backoff_sleep(n)
             continue
         service_error = _service_error(error, url, n + 1, timeout)
@@ -825,6 +829,7 @@ async def _batch_request(
                     retries,
                     timeout,
                     raise_status,
+                    method,
                 )
                 for url, kwargs in zip(urls, kwargs_list, strict=True)
             )
