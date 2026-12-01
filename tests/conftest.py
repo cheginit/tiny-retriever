@@ -1,11 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 from collections import Counter
+from unittest.mock import Mock
 
+import aioresponses.core
 import pytest
-from aiohttp import web
+from aiohttp import ClientResponse, web
+
+if "stream_writer" in inspect.signature(ClientResponse.__init__).parameters:
+
+    class _MockedResponse(ClientResponse):
+        # shortcut: aioresponses 0.7.9 omits stream_writer, which aiohttp 3.14 requires;
+        # drop once an aioresponses release passes it.
+        def __init__(self, *args, **kwargs) -> None:
+            kwargs.setdefault("stream_writer", Mock(output_size=0))
+            super().__init__(*args, **kwargs)
+
+    aioresponses.core.ClientResponse = _MockedResponse
 
 
 class LocalServer:
