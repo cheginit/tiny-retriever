@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import threading
+from types import SimpleNamespace
 
 import aiofiles.os
 import aiofiles.threadpool
@@ -16,7 +17,7 @@ from aiohttp import ServerFingerprintMismatch, web
 
 from tiny_retriever import check_downloads, download, fetch
 from tiny_retriever.exceptions import ServiceError
-from tiny_retriever.tiny_retriever import _get_loop_handler, _host_slots, _with_retries
+from tiny_retriever.tiny_retriever import _get_loop_handler, _host_slots, _replace, _with_retries
 
 
 @pytest.fixture(autouse=True)
@@ -190,6 +191,29 @@ class TestTemporaryFiles:
         assert fp.read_bytes() in (b"a" * 8, b"b" * 8)
         assert stray.read_bytes() == b"unrelated"
         assert sorted(tmp_path.iterdir()) == [fp, stray]
+
+    @pytest.mark.parametrize(("platform", "calls"), [("win32", 2), ("linux", 1)])
+    def test_busy_target_is_retried_only_on_windows(self, tmp_path, monkeypatch, platform, calls):
+        part, target = tmp_path / "out.bin.part", tmp_path / "out.bin"
+        part.write_bytes(b"new")
+        seen = []
+        real_replace = aiofiles.os.replace
+
+        async def busy_once(src, dst):
+            seen.append(dst)
+            if len(seen) == 1:
+                raise PermissionError(errno.EACCES, "Access is denied")
+            await real_replace(src, dst)
+
+        monkeypatch.setattr("tiny_retriever.tiny_retriever.sys", SimpleNamespace(platform=platform))
+        monkeypatch.setattr(aiofiles.os, "replace", busy_once)
+        if platform == "win32":
+            asyncio.run(_replace(part, target))
+            assert target.read_bytes() == b"new"
+        else:
+            with pytest.raises(PermissionError):
+                asyncio.run(_replace(part, target))
+        assert len(seen) == calls
 
     def test_open_cancelled_in_its_thread_leaves_no_file(self, server, tmp_path, monkeypatch):
         entered, gate, done = threading.Event(), threading.Event(), threading.Event()

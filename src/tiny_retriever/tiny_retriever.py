@@ -325,6 +325,21 @@ def _new_part(filepath: Path) -> Path:
         return part
 
 
+async def _replace(part: Path, filepath: Path) -> None:
+    """Move ``part`` over ``filepath``, retrying briefly while Windows holds the target."""
+    for delay in (0.05, 0.1, 0.2, 0.4):
+        try:
+            await aiofiles.os.replace(part, filepath)
+        except PermissionError:  # noqa: PERF203
+            # Windows denies a replace while another replace or an open handle holds the target.
+            if sys.platform != "win32":
+                raise
+            await asyncio.sleep(delay)
+        else:
+            return
+    await aiofiles.os.replace(part, filepath)
+
+
 async def _stream_file_once(
     session: ClientSession,
     url: StrOrURL,
@@ -377,7 +392,7 @@ async def _stream_file_once(
                 # setuid, setgid, and sticky bits do not, since the new file has a new owner.
                 with contextlib.suppress(FileNotFoundError):
                     part.chmod((await aiofiles.os.stat(filepath)).st_mode & 0o777)
-                await aiofiles.os.replace(part, filepath)
+                await _replace(part, filepath)
         finally:
             # Synchronous, so a second cancellation cannot skip it.
             with _local_file_ops():
