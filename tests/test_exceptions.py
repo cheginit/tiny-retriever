@@ -137,7 +137,7 @@ class TestExceptionClasses:
     @pytest.mark.parametrize("status", [None, 404])
     def test_service_error_survives_pickling(self, status):
         err = ServiceError("not found", "http://example.com/f", status)
-        copy = pickle.loads(pickle.dumps(err))
+        copy = pickle.loads(pickle.dumps(err))  # nosec B301
         assert type(copy) is ServiceError
         assert (str(copy), copy.message, copy.url, copy.status) == (
             str(err),
