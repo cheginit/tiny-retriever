@@ -1,11 +1,16 @@
 # pyright: reportMissingParameterType=false,reportArgumentType=false,reportCallIssue=false
 from __future__ import annotations
 
+import asyncio
+import logging
+import re
 import tempfile
 from pathlib import Path
 
 import pytest
+from aiohttp import ServerDisconnectedError
 from aioresponses import aioresponses
+from yarl import URL
 
 from tiny_retriever import check_downloads, download, fetch, unique_filename
 from tiny_retriever.exceptions import ServiceError
@@ -24,6 +29,13 @@ class TestFetchText:
             m.get("http://example.com/data", body="hello")
             result = fetch(["http://example.com/data"], "text")
             assert result == ["hello"]
+
+    def test_yarl_urls(self):
+        with aioresponses() as m:
+            m.get("http://example.com/1", body="first")
+            m.get("http://example.com/1", body="again")
+            assert fetch(URL("http://example.com/1"), "text") == "first"
+            assert fetch([URL("http://example.com/1")], "text") == ["again"]
 
     def test_multiple_urls(self):
         with aioresponses() as m:
@@ -88,6 +100,11 @@ class TestFetchJson:
             result = fetch(["http://example.com/a", "http://example.com/b"], "json")
             assert result == [{"a": 1}, {"b": 2}]
 
+    def test_json_served_as_text(self):
+        with aioresponses() as m:
+            m.get("http://example.com/json", body='{"a": 1}', content_type="text/plain")
+            assert fetch("http://example.com/json", "json") == {"a": 1}
+
     def test_post_with_json_body(self):
         with aioresponses() as m:
             m.post("http://example.com/api", payload={"status": "ok"})
@@ -140,6 +157,16 @@ class TestFetchErrorHandling:
             result = fetch("http://example.com/err", "text", raise_status=False, retries=1)
             assert result is None
 
+    def test_raise_status_false_logs_the_failure(self, caplog, tmp_path):
+        with aioresponses() as m, caplog.at_level(logging.WARNING, logger="tiny_retriever"):
+            m.get("http://example.com/err", status=500)
+            assert fetch("http://example.com/err", "text", raise_status=False, retries=1) is None
+            m.get("http://example.com/err", status=500)
+            download("http://example.com/err", tmp_path / "f.bin", raise_status=False, retries=1)
+        assert [r.levelname for r in caplog.records] == ["WARNING", "WARNING"]
+        assert all("example.com/err" in r.getMessage() for r in caplog.records)
+        assert "try again later" in caplog.text
+
     def test_raise_status_false_list_returns_none_elements(self):
         with aioresponses() as m:
             m.get("http://example.com/ok", body="ok")
@@ -164,6 +191,14 @@ class TestFetchErrorHandling:
             with pytest.raises((ServiceError, OSError)):
                 fetch("http://nonexistent.invalid/api", "text", retries=1)
 
+    def test_timeout_raises_service_error(self):
+        with aioresponses() as m:
+            m.get("http://example.com/slow", exception=asyncio.TimeoutError())
+            m.get("http://example.com/slow", exception=asyncio.TimeoutError())
+            with pytest.raises(ServiceError):
+                fetch("http://example.com/slow", "text", retries=1)
+            assert fetch("http://example.com/slow", "text", raise_status=False, retries=1) is None
+
     def test_value_error_raises_service_error(self):
         from tiny_retriever.exceptions import ServiceError
 
@@ -174,6 +209,13 @@ class TestFetchErrorHandling:
             )
             with pytest.raises(ServiceError):
                 fetch("http://example.com/bad", "text")
+
+    def test_malformed_url_is_a_service_error(self, caplog):
+        with pytest.raises(ServiceError, match=r"http://\[broken"):
+            fetch("http://[broken", "text")
+        with caplog.at_level(logging.WARNING, logger="tiny_retriever"):
+            assert fetch("http://[broken", "text", raise_status=False) is None
+        assert "http://[broken" in caplog.text
 
     def test_value_error_no_raise_returns_none(self):
         with aioresponses() as m:
@@ -277,6 +319,43 @@ class TestDownload:
                 download("http://example.com/truncated", fp)
             assert not fp.exists()
 
+    def test_size_mismatch_respects_raise_status(self, tmp_path):
+        with aioresponses() as m:
+            m.get("http://example.com/f", body=b"short", headers={"Content-Length": "100"})
+            download("http://example.com/f", tmp_path / "out.bin", raise_status=False)
+        assert list(tmp_path.iterdir()) == []
+
+    def test_failed_request_keeps_existing_file(self, tmp_path):
+        fp = tmp_path / "out.csv"
+        fp.write_bytes(b"cached")
+        with aioresponses() as m:
+            m.get("http://example.com/f", status=500)
+            m.get("http://example.com/f", status=404)
+            with pytest.raises(ServiceError):
+                download("http://example.com/f", fp, retries=1)
+            download("http://example.com/f", fp, raise_status=False)
+        assert fp.read_bytes() == b"cached"
+        assert list(tmp_path.iterdir()) == [fp]
+
+    def test_incomplete_download_keeps_existing_file(self, tmp_path):
+        fp = tmp_path / "out.csv"
+        fp.write_bytes(b"cached")
+        with aioresponses() as m:
+            m.get("http://example.com/f", body=b"short", headers={"Content-Length": "100"})
+            with pytest.raises(ServiceError, match="does not match expected size"):
+                download("http://example.com/f", fp)
+        assert fp.read_bytes() == b"cached"
+        assert list(tmp_path.iterdir()) == [fp]
+
+    def test_complete_download_replaces_existing_file(self, tmp_path):
+        fp = tmp_path / "out.csv"
+        fp.write_bytes(b"stale")
+        with aioresponses() as m:
+            m.get("http://example.com/f", body=b"fresh data", headers={"Content-Length": "10"})
+            download("http://example.com/f", fp)
+        assert fp.read_bytes() == b"fresh data"
+        assert list(tmp_path.iterdir()) == [fp]
+
     def test_no_content_length_skips_size_check(self):
         with aioresponses() as m, tempfile.TemporaryDirectory() as tmp:
             m.get("http://example.com/f", body=b"data", headers={})
@@ -338,9 +417,9 @@ class TestFetchRetry:
             with pytest.raises(ServiceError):
                 fetch("http://example.com/api", "text", retries=3)
 
-    def test_retryable_oserror_then_succeeds(self):
+    def test_retryable_disconnect_then_succeeds(self):
         with aioresponses() as m:
-            m.get("http://example.com/api", exception=OSError("connection reset"))
+            m.get("http://example.com/api", exception=ServerDisconnectedError())
             m.get("http://example.com/api", body="ok")
             result = fetch("http://example.com/api", "text", retries=2)
             assert result == "ok"
@@ -447,15 +526,23 @@ class TestCheckDownloadsRetry:
             result = check_downloads("http://example.com/f", fp, retries=2)
             assert result == {}
 
-    def test_returns_negative_after_retries_exhausted(self):
+    def test_raises_after_retries_exhausted(self):
         with aioresponses() as m, tempfile.TemporaryDirectory() as tmp:
             fp = Path(tmp) / "file.bin"
             fp.write_bytes(b"data")
             m.get("http://example.com/f", status=500)
             m.get("http://example.com/f", status=500)
-            # All retries fail so remote size is -1 (unknown), file treated as valid
-            result = check_downloads("http://example.com/f", fp, retries=2)
-            assert result == {}
+            with pytest.raises(ServiceError, match="try again later"):
+                check_downloads("http://example.com/f", fp, retries=2)
+
+    def test_raises_on_permanent_error(self, tmp_path):
+        fp = tmp_path / "file.bin"
+        fp.write_bytes(b"data")
+        with aioresponses() as m:
+            m.get("http://example.com/f", status=404)
+            with pytest.raises(ServiceError) as err:
+                check_downloads("http://example.com/f", fp)
+        assert "try again later" not in str(err.value)
 
 
 class TestCheckDownloads:
@@ -585,6 +672,7 @@ class TestUniqueFilename:
 
 class TestJsonSerialize:
     def test_uses_orjson_when_available(self):
+        pytest.importorskip("orjson")
         import tiny_retriever.tiny_retriever as mod
 
         assert mod.HAS_ORJSON is True
@@ -599,3 +687,369 @@ class TestJsonSerialize:
         result = mod._json_serialize({"key": "value"})
         assert isinstance(result, str)
         assert '"key"' in result
+
+
+def _settings_in_clean_env(**env_vars):
+    """Import tiny_retriever in a fresh interpreter whose environment has only ``env_vars`` set."""
+    import os
+    import subprocess
+    import sys
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("MAX_RETRIES", "BACKOFF_FACTOR", "MAX_CONCURRENT_CALLS")
+    }
+    code = "import tiny_retriever.tiny_retriever as t; print(t.MAX_RETRIES, t.BACKOFF_FACTOR, t.MAX_CONCURRENT_CALLS)"
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        env={**env, **env_vars},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+class TestRetryWindow:
+    URL = "http://example.com/flaky"
+
+    @staticmethod
+    def _record_sleeps(monkeypatch):
+        """Record the module's backoff sleeps without sleeping or touching asyncio itself."""
+        import asyncio
+
+        from tiny_retriever import tiny_retriever as tr
+
+        waits = []
+
+        class _Asyncio:
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+            @staticmethod
+            async def sleep(delay, *args, **kwargs):
+                waits.append(delay)
+                await asyncio.sleep(0)
+
+        monkeypatch.setattr(tr, "asyncio", _Asyncio())
+        return waits
+
+    def test_defaults_retry_briefly(self):
+        """Three attempts back off 0.5 then 1 s before jitter, then the error surfaces."""
+        out = _settings_in_clean_env()
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.split() == ["3", "0.5", "10"]
+
+    def test_default_retries_ride_out_failures(self, monkeypatch):
+        from tiny_retriever import tiny_retriever as tr
+
+        waits = self._record_sleeps(monkeypatch)
+        failures = tr.MAX_RETRIES - 1
+        with aioresponses() as m:
+            for _ in range(failures):
+                m.get(self.URL, status=502)
+            m.get(self.URL, body="ok")
+            assert fetch(self.URL, "text") == "ok"
+        assert len(waits) == failures
+        for attempt, wait in enumerate(waits):
+            base = min(tr.BACKOFF_FACTOR * 2**attempt, 30.0)
+            assert base <= wait <= 1.5 * base
+
+    def test_gives_up_after_max_retries(self, monkeypatch):
+        from tiny_retriever import tiny_retriever as tr
+
+        self._record_sleeps(monkeypatch)
+        with aioresponses() as m:
+            for _ in range(tr.MAX_RETRIES):
+                m.get(self.URL, status=502)
+            m.get(self.URL, body="ok")
+            with pytest.raises(ServiceError, match=r"temporary problem .* try again later"):
+                fetch(self.URL, "text")
+            assert sum(len(calls) for calls in m.requests.values()) == tr.MAX_RETRIES
+
+    def test_permanent_errors_do_not_suggest_retrying(self, monkeypatch):
+        self._record_sleeps(monkeypatch)
+        with aioresponses() as m:
+            m.get(self.URL, status=404)
+            with pytest.raises(ServiceError) as err:
+                fetch(self.URL, "text")
+            assert sum(len(calls) for calls in m.requests.values()) == 1
+        assert "try again later" not in str(err.value)
+
+    def test_post_server_error_is_not_retried(self, monkeypatch):
+        """The server may have acted on a POST, so its 5xx reports at once."""
+        self._record_sleeps(monkeypatch)
+        with aioresponses() as m:
+            m.post(self.URL, status=502)
+            m.post(self.URL, body="ok")
+            with pytest.raises(ServiceError, match=r"1 attempt failed\); try again later"):
+                fetch(self.URL, "text", request_method="post")
+            assert sum(len(calls) for calls in m.requests.values()) == 1
+
+    def test_post_connection_error_is_retried(self, monkeypatch):
+        self._record_sleeps(monkeypatch)
+        with aioresponses() as m:
+            m.post(self.URL, exception=ServerDisconnectedError())
+            m.post(self.URL, body="ok")
+            assert fetch(self.URL, "text", request_method="post") == "ok"
+
+    def test_env_overrides_retry_defaults(self):
+        out = _settings_in_clean_env(MAX_RETRIES="2", BACKOFF_FACTOR="0.25")
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.split() == ["2", "0.25", "10"]
+
+    def test_env_accepts_a_huge_integer(self):
+        out = _settings_in_clean_env(MAX_CONCURRENT_CALLS="9" * 400)
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.split() == ["3", "0.5", "9" * 400]
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("MAX_RETRIES", "0"),
+            ("MAX_RETRIES", "-1"),
+            ("MAX_RETRIES", "-" + "9" * 400),
+            ("MAX_RETRIES", "2.5"),
+            ("MAX_RETRIES", ""),
+            ("BACKOFF_FACTOR", "bad"),
+            ("BACKOFF_FACTOR", "-1"),
+            ("BACKOFF_FACTOR", "nan"),
+            ("BACKOFF_FACTOR", "inf"),
+            ("MAX_CONCURRENT_CALLS", "many"),
+            ("MAX_CONCURRENT_CALLS", "0"),
+        ],
+    )
+    def test_unusable_env_settings_warn_and_use_the_default(self, name, value):
+        out = _settings_in_clean_env(**{name: value})
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.split() == ["3", "0.5", "10"]
+        assert f"Ignoring the {name} environment variable ({value!r})" in out.stderr
+
+    @pytest.mark.parametrize("retries", [0, -1])
+    def test_fewer_than_one_attempt_is_rejected(self, retries, tmp_path):
+        from tiny_retriever.exceptions import InputValueError
+
+        with pytest.raises(InputValueError, match="Given retries"):
+            fetch(self.URL, "text", retries=retries)
+        with pytest.raises(InputValueError, match="Given retries"):
+            download(self.URL, tmp_path / "f.bin", retries=retries)
+        with pytest.raises(InputValueError, match="Given retries"):
+            check_downloads(self.URL, tmp_path / "f.bin", retries=retries)
+
+
+def test_readme_imports_work():
+    readme = (Path(__file__).parents[1] / "README.md").read_text()
+    blocks = re.findall(r"```python\n(.*?)```", readme, flags=re.DOTALL)
+    imports = [
+        line
+        for block in blocks
+        for line in block.splitlines()
+        if line.startswith(("import", "from"))
+    ]
+    assert imports
+    for line in imports:
+        exec(line, {})
+
+
+class TestFetchResponse:
+    @pytest.fixture(autouse=True)
+    def _no_backoff(self, monkeypatch):
+        async def _noop(*_args, **_kwargs):
+            pass
+
+        monkeypatch.setattr("tiny_retriever.tiny_retriever._backoff_sleep", _noop)
+
+    def test_single_url_returns_response(self):
+        from tiny_retriever import Response, fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/api", payload={"ok": True}, headers={"ETag": "abc"})
+            result = fetch_response("http://example.com/api", "json")
+            assert isinstance(result, Response)
+            assert result.status == 200
+            assert result.data == {"ok": True}
+            assert result.headers["ETag"] == "abc"
+
+    def test_list_of_urls_returns_list_of_response(self):
+        from tiny_retriever import Response, fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/a", payload={"a": 1})
+            m.get("http://example.com/b", payload={"b": 2})
+            result = fetch_response(["http://example.com/a", "http://example.com/b"], "json")
+            assert isinstance(result, list)
+            assert len(result) == 2
+            assert all(isinstance(r, Response) for r in result)
+            assert result[0].data == {"a": 1}
+            assert result[1].data == {"b": 2}
+
+    def test_404_does_not_raise(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/api", status=404, payload={"error": "not found"})
+            result = fetch_response("http://example.com/api", "json")
+            assert result.status == 404
+            assert result.data == {"error": "not found"}
+
+    def test_500_retries_then_returns_final(self):
+        # Three 500s in a row → final Response returned with status 500.
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/api", status=500)
+            m.get("http://example.com/api", status=500)
+            m.get("http://example.com/api", status=500)
+            result = fetch_response("http://example.com/api", "json", retries=3)
+            assert result.status == 500
+
+    def test_500_then_200_returns_200(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/api", status=500)
+            m.get("http://example.com/api", payload={"ok": True})
+            result = fetch_response("http://example.com/api", "json", retries=2)
+            assert result.status == 200
+            assert result.data == {"ok": True}
+
+    def test_post_500_is_returned_without_retry(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.post("http://example.com/api", status=500)
+            m.post("http://example.com/api", payload={"ok": True})
+            result = fetch_response("http://example.com/api", "json", request_method="post")
+            assert result.status == 500
+            assert sum(len(calls) for calls in m.requests.values()) == 1
+
+    def test_429_is_retried(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/api", status=429, headers={"Retry-After": "1"})
+            m.get("http://example.com/api", payload={"ok": True})
+            result = fetch_response("http://example.com/api", "json", retries=2)
+            assert result.status == 200
+
+    def test_network_error_raises_service_error(self):
+        from tiny_retriever import fetch_response
+        from tiny_retriever.exceptions import ServiceError
+
+        with aioresponses() as m:
+            m.get(
+                "http://example.com/api",
+                exception=OSError("connection failed"),
+            )
+            with pytest.raises((ServiceError, OSError)):
+                fetch_response("http://example.com/api", "json", retries=1)
+
+    def test_etag_and_last_modified_surfaced(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.get(
+                "http://example.com/api",
+                payload={"ok": True},
+                headers={
+                    "ETag": 'W/"v1"',
+                    "Last-Modified": "Mon, 01 Jan 2026 00:00:00 GMT",
+                },
+            )
+            result = fetch_response("http://example.com/api", "json")
+            assert result.headers.get("ETag") == 'W/"v1"'
+            assert result.headers.get("Last-Modified") == "Mon, 01 Jan 2026 00:00:00 GMT"
+
+    def test_post_with_json_body(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.post("http://example.com/api", payload={"acked": True})
+            result = fetch_response(
+                "http://example.com/api",
+                "json",
+                request_method="post",
+                request_kwargs={"json": {"q": "test"}},
+            )
+            assert result.status == 200
+            assert result.data == {"acked": True}
+
+    def test_unparseable_json_yields_none_data(self):
+        from tiny_retriever import fetch_response
+
+        with aioresponses() as m:
+            m.get("http://example.com/api", status=503, body="<html>503</html>")
+            result = fetch_response("http://example.com/api", "json", retries=1)
+            assert result.status == 503
+            assert result.data is None
+
+
+class TestRetryAfterAndIsRetryable:
+    def test_is_retryable_includes_429(self):
+        from aiohttp import ClientResponseError, RequestInfo
+        from yarl import URL as YURL
+
+        from tiny_retriever.tiny_retriever import _is_retryable
+
+        request_info = RequestInfo(
+            url=YURL("http://example.com/"),
+            method="GET",
+            headers={},
+            real_url=YURL("http://example.com/"),
+        )
+        exc = ClientResponseError(request_info=request_info, history=(), status=429)
+        assert _is_retryable(exc) is True
+
+    def test_is_retryable_excludes_404(self):
+        from aiohttp import ClientResponseError, RequestInfo
+        from yarl import URL as YURL
+
+        from tiny_retriever.tiny_retriever import _is_retryable
+
+        request_info = RequestInfo(
+            url=YURL("http://example.com/"),
+            method="GET",
+            headers={},
+            real_url=YURL("http://example.com/"),
+        )
+        exc = ClientResponseError(request_info=request_info, history=(), status=404)
+        assert _is_retryable(exc) is False
+
+    def test_retry_after_seconds_integer(self):
+        from tiny_retriever.tiny_retriever import _retry_after_seconds
+
+        assert _retry_after_seconds(headers={"Retry-After": "30"}) == 30.0
+
+    def test_retry_after_seconds_http_date(self):
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+
+        from tiny_retriever.tiny_retriever import _retry_after_seconds
+
+        future = datetime.now(timezone.utc) + timedelta(seconds=120)
+        header_value = format_datetime(future, usegmt=True)
+        result = _retry_after_seconds(headers={"Retry-After": header_value})
+        assert result is not None
+        # Allow a few seconds of slop for clock differences in the test runner.
+        assert 110 <= result <= 130
+
+    def test_retry_after_seconds_returns_none_when_missing(self):
+        from tiny_retriever.tiny_retriever import _retry_after_seconds
+
+        assert _retry_after_seconds(headers={}) is None
+        assert _retry_after_seconds() is None
+
+    def test_retry_after_seconds_invalid_value(self):
+        from tiny_retriever.tiny_retriever import _retry_after_seconds
+
+        assert _retry_after_seconds(headers={"Retry-After": "not-a-number"}) is None
+
+    def test_backoff_sleep_honors_retry_after(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        from tiny_retriever.tiny_retriever import _backoff_sleep
+
+        with patch.object(asyncio, "sleep", new_callable=AsyncMock) as mock_sleep:
+            asyncio.run(_backoff_sleep(0, factor=1.0, headers={"Retry-After": "42"}))
+            mock_sleep.assert_called_once_with(42.0)

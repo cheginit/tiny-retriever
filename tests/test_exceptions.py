@@ -1,6 +1,8 @@
 # pyright: reportMissingParameterType=false,reportArgumentType=false,reportCallIssue=false
 from __future__ import annotations
 
+import pickle
+
 import pytest
 from aioresponses import aioresponses
 
@@ -33,6 +35,15 @@ class TestInputValidation:
                 request_kwargs=[{"params": {"a": "1"}}],
             )
 
+    def test_fetch_one_kwargs_dict_for_several_urls(self):
+        with aioresponses() as m, pytest.raises(InputTypeError, match="one per URL"):
+            m.get("http://example.com/1?a=1", body="first")
+            fetch(
+                ["http://example.com/1", "http://example.com/2"],
+                "text",
+                request_kwargs={"params": {"a": "1"}},
+            )
+
     def test_fetch_request_kwargs_not_dict(self):
         with pytest.raises(InputTypeError, match="list of dict"):
             fetch(["http://example.com/1"], "text", request_kwargs=["invalid"])
@@ -41,9 +52,31 @@ class TestInputValidation:
         with pytest.raises(InputValueError, match="invalid"):
             fetch(["http://example.com/1"], "text", request_kwargs=[{"invalid": "value"}])
 
+    @pytest.mark.parametrize("key", ["timeout", "method", "str_or_url", "self"])
+    def test_fetch_request_kwargs_set_by_fetch(self, key):
+        with aioresponses() as m, pytest.raises(InputValueError, match=key):
+            m.get("http://example.com/1", body="ok")
+            fetch("http://example.com/1", "text", request_kwargs={key: "x"})
+
+    def test_fetch_request_kwargs_generator(self):
+        with aioresponses() as m:
+            m.get("http://example.com/1?a=1", body="r1")
+            m.get("http://example.com/2?b=2", body="r2")
+            result = fetch(
+                ["http://example.com/1", "http://example.com/2"],
+                "text",
+                request_kwargs=({"params": p} for p in ({"a": "1"}, {"b": "2"})),
+            )
+        assert result == ["r1", "r2"]
+
     def test_download_length_mismatch(self):
         with pytest.raises(InputTypeError, match="lists of the same size"):
             download(["http://example.com/1", "http://example.com/2"], ["file1.txt"])
+
+    def test_download_to_a_directory(self, tmp_path):
+        with aioresponses() as m, pytest.raises(InputTypeError, match="directories"):
+            m.get("http://example.com/1", body="ok")
+            download("http://example.com/1", tmp_path)
 
     def test_check_downloads_length_mismatch(self):
         with pytest.raises(InputTypeError, match="lists of the same size"):
@@ -77,6 +110,16 @@ class TestServiceError:
             with pytest.raises(ServiceError, match=r"example\.com/fail"):
                 fetch("http://example.com/fail", "text", retries=1)
 
+    def test_http_error_keeps_status_and_body_excerpt(self):
+        body = "Invalid parameter 'foo'" + "x" * 2000
+        with aioresponses() as m:
+            m.get("http://example.com/bad", status=400, body=body)
+            with pytest.raises(ServiceError) as err:
+                fetch("http://example.com/bad", "text")
+        assert err.value.status == 400
+        assert "Invalid parameter 'foo'" in str(err.value)
+        assert len(str(err.value)) < 700
+
     def test_download_http_error(self):
         with aioresponses() as m:
             m.get("http://example.com/file", status=503)
@@ -89,6 +132,19 @@ class TestExceptionClasses:
         err = ServiceError("connection refused", "http://example.com")
         assert "connection refused" in err.message
         assert "http://example.com" in err.message
+        assert err.status is None
+
+    @pytest.mark.parametrize("status", [None, 404])
+    def test_service_error_survives_pickling(self, status):
+        err = ServiceError("not found", "http://example.com/f", status)
+        copy = pickle.loads(pickle.dumps(err))  # nosec B301
+        assert type(copy) is ServiceError
+        assert (str(copy), copy.message, copy.url, copy.status) == (
+            str(err),
+            err.message,
+            "http://example.com/f",
+            status,
+        )
 
     def test_input_value_error_message(self):
         err = InputValueError("method", ("get", "post"))

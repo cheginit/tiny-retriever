@@ -4,12 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import hashlib
 import importlib.util
 import json
+import logging
+import math
 import os
 import random
-from collections.abc import Iterable, Sequence
+import secrets
+import sys
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from functools import partial
 from inspect import signature
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -27,18 +37,23 @@ import aiofiles
 import aiofiles.os
 import aiofiles.ospath
 from aiohttp import (
-    ClientConnectorDNSError,
+    ClientConnectionError,
+    ClientError,
+    ClientPayloadError,
     ClientResponseError,
     ClientSession,
+    ClientSSLError,
     ClientTimeout,
+    ServerFingerprintMismatch,
     TCPConnector,
 )
-from multidict import MultiDict
+from multidict import CIMultiDict, MultiDict
 from yarl import URL
 
 from tiny_retriever.exceptions import InputTypeError, InputValueError, ServiceError
 
 HAS_ORJSON = importlib.util.find_spec("orjson") is not None
+_logger = logging.getLogger(__name__)
 
 
 def _json_serialize(obj: Any) -> str:
@@ -51,7 +66,7 @@ def _json_serialize(obj: Any) -> str:
 
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Iterator
     from ssl import SSLContext
 
     from aiohttp import ClientResponse
@@ -61,45 +76,228 @@ if TYPE_CHECKING:
 
     T = TypeVar("T")
 
-__all__ = ["check_downloads", "download", "fetch", "unique_filename"]
+__all__ = [
+    "Response",
+    "check_downloads",
+    "download",
+    "fetch",
+    "fetch_response",
+    "unique_filename",
+]
 
-# Maximum number of overall concurrent requests
-MAX_CONCURRENT_CALLS = int(os.getenv("MAX_CONCURRENT_CALLS", "10"))
+
+@dataclass(frozen=True, slots=True)
+class Response:
+    """A parsed HTTP response with status, headers, and body exposed.
+
+    Returned by :func:`fetch_response`. Unlike :func:`fetch`, this object
+    carries the response **regardless of HTTP status** so the caller can
+    distinguish 4xx, 429, and 5xx errors and inspect headers such as
+    ``ETag``, ``Last-Modified``, or ``Retry-After``.
+
+    Parameters
+    ----------
+    data : Any
+        Parsed body (``str``, ``dict``, or ``bytes`` depending on the
+        ``return_type`` argument). ``None`` when the body could not be
+        parsed (typical for 204/304 responses or non-JSON 4xx pages).
+    status : int
+        HTTP status code from the final attempt.
+    headers : multidict.CIMultiDict[str]
+        Case-insensitive copy of the response headers.
+    """
+
+    data: Any
+    status: int
+    headers: CIMultiDict[str]
+
+
 CHUNK_SIZE = 1024 * 1024  # Default chunk size (1 MB)
 MAX_HOSTS = 4  # Maximum connections to a single host (rate-limited service)
 TIMEOUT = 2 * 60  # Per-request timeout for in seconds (2 minutes)
-MAX_RETRIES = 3  # Default number of retry attempts
 
 
-_HANDLED_EXCEPTIONS = (
-    ClientResponseError,
-    ClientConnectorDNSError,
-    OSError,
-    UnicodeDecodeError,
-    ValueError,
-)
+def _env_setting(name: str, default: float, *, minimum: float, integer: bool = False) -> float:
+    """Read a numeric setting from the environment, warning and using the default when unusable."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw) if integer else float(raw)
+    except ValueError:
+        value = math.nan
+    # An int is finite however large, and math.isfinite would overflow converting it.
+    if (isinstance(value, int) or math.isfinite(value)) and value >= minimum:
+        return value
+    kind = "an integer" if integer else "a finite number"
+    _logger.warning(
+        "Ignoring the %s environment variable (%r): expected %s >= %g; using %g.",
+        name,
+        raw,
+        kind,
+        minimum,
+        default,
+    )
+    return default
 
 
-def _is_retryable(exc: Exception) -> bool:
-    """Check if an exception is transient and worth retrying."""
-    if isinstance(exc, ClientResponseError) and exc.status >= 500:
-        return True
-    return isinstance(exc, (ClientConnectorDNSError, asyncio.TimeoutError, OSError))
+# Attempts per request and the first backoff in seconds (doubling, capped at 30 s).
+# The defaults retry for about 2 s, then report the transient failure so the
+# caller can try again later.
+MAX_RETRIES = int(_env_setting("MAX_RETRIES", 3, minimum=1, integer=True))
+BACKOFF_FACTOR = _env_setting("BACKOFF_FACTOR", 0.5, minimum=0)
+# Maximum number of concurrent requests in one call of fetch, download, or check_downloads
+MAX_CONCURRENT_CALLS = int(_env_setting("MAX_CONCURRENT_CALLS", 10, minimum=1, integer=True))
 
 
-async def _backoff_sleep(attempt: int, factor: float = 0.5, maximum: float = 30.0) -> None:
-    """Sleep with exponential backoff and jitter."""
+# Errors of a request. Local file errors, marked by _local_file_ops, raise as they are.
+_HANDLED_EXCEPTIONS = (ClientError, asyncio.TimeoutError, ValueError)
+
+
+class _LocalFileError(Exception):
+    """Carry an error of a local file operation past the request error handling."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+@contextlib.contextmanager
+def _local_file_ops() -> Iterator[None]:
+    """Mark the errors raised inside as local, such as a TimeoutError of a network drive."""
+    try:
+        yield
+    except Exception as ex:
+        raise _LocalFileError(ex) from ex
+
+
+def _is_transient(exc: Exception) -> bool:
+    """Check if a failure is likely temporary, so trying again later may work."""
+    if isinstance(exc, ClientResponseError):
+        return exc.status == 429 or exc.status >= 500
+    if isinstance(exc, (ClientSSLError, ServerFingerprintMismatch)):
+        return False
+    return isinstance(exc, (ClientConnectionError, ClientPayloadError, asyncio.TimeoutError))
+
+
+def _is_retryable(exc: Exception, method: RequestMethod = "get") -> bool:
+    """Check if a failure is worth retrying now.
+
+    Timeouts are not, since each attempt already waited the full timeout. Nor is
+    a POST's server error, since the server may have acted on the request.
+    """
+    if method == "post" and isinstance(exc, ClientResponseError) and exc.status >= 500:
+        return False
+    timed_out = isinstance(exc, asyncio.TimeoutError) or isinstance(
+        exc.__cause__, asyncio.TimeoutError
+    )
+    return _is_transient(exc) and not timed_out
+
+
+def _is_retryable_status(status: int, method: RequestMethod = "get") -> bool:
+    """Status-code variant of :func:`_is_retryable` for use without an exception."""
+    return status == 429 or (status >= 500 and method != "post")
+
+
+def _retry_after_seconds(
+    *,
+    exc: Exception | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> float | None:
+    """Extract a ``Retry-After`` value (in seconds) from headers or an exception.
+
+    The header may be either an integer number of seconds or an HTTP-date
+    per RFC 7231. Returns ``None`` when neither source carries the header
+    or the value cannot be parsed.
+    """
+    raw: str | None = None
+    if headers is not None:
+        raw = headers.get("Retry-After")
+    if raw is None and exc is not None:
+        exc_headers = getattr(exc, "headers", None)
+        if exc_headers is not None:
+            raw = exc_headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    try:
+        target = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    return max((target - datetime.now(timezone.utc)).total_seconds(), 0.0)
+
+
+async def _backoff_sleep(
+    attempt: int,
+    factor: float = BACKOFF_FACTOR,
+    maximum: float = 30.0,
+    *,
+    exc: Exception | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> None:
+    """Sleep before retrying.
+
+    When the server provides a ``Retry-After`` header (via ``exc`` or
+    ``headers``), honor it verbatim — no jitter, no cap. Otherwise, sleep
+    with exponential backoff plus jitter, capped at ``maximum`` seconds.
+    """
+    retry_after = _retry_after_seconds(exc=exc, headers=headers)
+    if retry_after is not None:
+        await asyncio.sleep(retry_after)
+        return
     timeout = min(factor * (2.0**attempt), maximum)
     timeout += random.uniform(0, timeout * 0.5)  # noqa: S311
     await asyncio.sleep(timeout)
 
 
-async def _try_once(coro: Coroutine[Any, Any, T]) -> tuple[T, None] | tuple[None, Exception]:
-    """Execute a coroutine once, returning ``(result, None)`` on success or ``(None, exc)`` on handled failure."""
+def _service_error(error: Exception, url: StrOrURL, attempts: int, timeout: float) -> ServiceError:
+    """Wrap a request's final error, saying so when the failure is transient."""
+    if isinstance(error, asyncio.TimeoutError):
+        msg = f"Timed out after {timeout:g} s" + (f" ({error})" if str(error) else "")
+    else:
+        msg = str(error)
+    if _is_transient(error):
+        failed = "1 attempt" if attempts == 1 else f"{attempts} attempts"
+        msg += f"\nThe service has a temporary problem ({failed} failed); try again later."
+    status = error.status if isinstance(error, ClientResponseError) else None
+    return ServiceError(msg, str(url), status)
+
+
+def _check_retries(retries: int) -> None:
+    """Reject attempt counts below one, which would skip every request."""
+    if retries < 1:
+        msg = f"retries ({retries})"
+        raise InputValueError(msg, ["an integer >= 1"])
+
+
+# Uncompressed bodies, so Content-Length is the size of the file on disk.
+_IDENTITY = {"Accept-Encoding": "identity"}
+_EXCERPT_BYTES = 500
+
+
+async def _check_status(response: ClientResponse) -> None:
+    """Raise ``ClientResponseError`` for an HTTP error status, quoting the start of its body."""
+    if response.ok:
+        return
+    message = response.reason or ""
+    cause: Exception | None = None
     try:
-        return await coro, None
-    except _HANDLED_EXCEPTIONS as ex:
-        return None, ex
+        excerpt = (await response.content.read(_EXCERPT_BYTES)).decode(errors="replace").strip()
+    except (ClientError, asyncio.TimeoutError) as err:
+        # The status is known, so a body that fails to arrive only loses the excerpt.
+        excerpt, cause = "", err
+    if excerpt:
+        message += f": {excerpt}"
+    raise ClientResponseError(
+        response.request_info,
+        response.history,
+        status=response.status,
+        message=message,
+        headers=response.headers,
+    ) from cause
 
 
 async def _get_filesize_once(
@@ -108,8 +306,38 @@ async def _get_filesize_once(
     timeout: ClientTimeout,
 ) -> int:
     """Single attempt to get remote file size from Content-Length header."""
-    async with session.get(url, timeout=timeout) as response:
+    async with session.get(url, timeout=timeout, headers=_IDENTITY) as response:
+        await _check_status(response)
         return int(response.headers.get("Content-Length", -1))
+
+
+def _new_part(filepath: Path) -> Path:
+    """Create an empty file next to ``filepath`` for one attempt to stream into."""
+    while True:
+        # Trimmed so the temporary name fits a 255-byte name limit.
+        stem = filepath.name.encode()[:240].decode(errors="ignore")
+        part = filepath.with_name(f"{stem}.{secrets.token_hex(4)}.part")
+        try:
+            # Mode 0o666 leaves the permissions of a new file to the umask, as open() does.
+            os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+        except FileExistsError:
+            continue
+        return part
+
+
+async def _replace(part: Path, filepath: Path) -> None:
+    """Move ``part`` over ``filepath``, retrying briefly while Windows holds the target."""
+    for delay in (0.05, 0.1, 0.2, 0.4):
+        try:
+            await aiofiles.os.replace(part, filepath)
+        except PermissionError:  # noqa: PERF203
+            # Windows denies a replace while another replace or an open handle holds the target.
+            if sys.platform != "win32":
+                raise
+            await asyncio.sleep(delay)
+        else:
+            return
+    await aiofiles.os.replace(part, filepath)
 
 
 async def _stream_file_once(
@@ -129,26 +357,46 @@ async def _stream_file_once(
       does not depend on filesystem flush timing.
     - When ``Content-Length`` is absent the download is accepted as-is
       because no server-side reference is available.
+    - The body streams to a temporary file of this attempt alone, which
+      replaces ``filepath`` only once complete, so a failed attempt leaves
+      an existing file as it was and concurrent attempts never mix.
     """
-    async with session.get(url, timeout=timeout) as response:
+    async with session.get(url, timeout=timeout, headers=_IDENTITY) as response:
+        await _check_status(response)
         remote_size = int(response.headers.get("Content-Length", -1))
-        if remote_size > 0 and await aiofiles.ospath.exists(filepath):
-            stat = await aiofiles.os.stat(filepath)
-            if stat.st_size == remote_size:
-                return
+        with _local_file_ops():
+            if remote_size > 0 and await aiofiles.ospath.exists(filepath):
+                stat = await aiofiles.os.stat(filepath)
+                if stat.st_size == remote_size:
+                    return
+            part = _new_part(filepath)
 
-        written = 0
-        async with aiofiles.open(filepath, "wb") as file:
-            async for chunk in response.content.iter_chunked(chunk_size):
-                await file.write(chunk)
-                written += len(chunk)
-        if remote_size > 0 and written != remote_size:
-            await aiofiles.os.unlink(filepath)
-            msg = f"Downloaded file size does not match expected size ({written} != {remote_size})"
-            raise ServiceError(
-                msg,
-                str(url),
-            )
+        try:
+            written = 0
+            with _local_file_ops():
+                # No O_CREAT, so an open that outlives its cancellation cannot recreate the file.
+                file = await aiofiles.open(part, "r+b")
+            try:
+                async for chunk in response.content.iter_chunked(chunk_size):
+                    with _local_file_ops():
+                        await file.write(chunk)
+                    written += len(chunk)
+            finally:
+                with _local_file_ops():
+                    await file.close()
+            if remote_size > 0 and written != remote_size:
+                msg = f"Downloaded file size does not match expected size ({written} != {remote_size})"
+                raise ValueError(msg)
+            with _local_file_ops():
+                # The replaced file's permissions carry over, so a private file stays private;
+                # setuid, setgid, and sticky bits do not, since the new file has a new owner.
+                with contextlib.suppress(FileNotFoundError):
+                    part.chmod((await aiofiles.os.stat(filepath)).st_mode & 0o777)
+                await _replace(part, filepath)
+        finally:
+            # Synchronous, so a second cancellation cannot skip it.
+            with _local_file_ops():
+                part.unlink(missing_ok=True)
 
 
 class _ResponseHandler(Protocol):
@@ -165,6 +413,7 @@ async def _make_request_once(
 ) -> ResponseT:
     """Single attempt to make an HTTP request and process the response."""
     async with session.request(method, url, timeout=ClientTimeout(timeout), **kwargs) as response:
+        await _check_status(response)
         return await response_handler(response)
 
 
@@ -175,7 +424,10 @@ class _AsyncLoopThread(Thread):
 
     def __init__(self) -> None:
         super().__init__(daemon=True)
-        self.loop = asyncio.new_event_loop()
+        # A selector loop on Windows, made here so the process-wide policy stays as it is.
+        self.loop = (
+            asyncio.SelectorEventLoop() if sys.platform == "win32" else asyncio.new_event_loop()
+        )
         self._running = Event()
 
     @classmethod
@@ -209,6 +461,12 @@ class _AsyncLoopThread(Thread):
         try:
             self.loop.run_forever()
         finally:
+            # Let whatever is still running clean up before the loop closes, as asyncio.run does.
+            tasks = asyncio.all_tasks(self.loop)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                self.loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
             self.loop.run_until_complete(self.loop.shutdown_asyncgens())
             self.loop.close()
             self._running.clear()
@@ -217,7 +475,6 @@ class _AsyncLoopThread(Thread):
         """Stop the event loop thread."""
         if self._running.is_set():
             self.loop.call_soon_threadsafe(self.loop.stop)
-            self._running.wait()  # Wait for event to be cleared
             self.join()  # Wait for thread to finish
 
 
@@ -227,27 +484,110 @@ def _get_loop_handler() -> _AsyncLoopThread:
 
 
 def _run_in_event_loop(coro: Coroutine[Any, Any, T]) -> T:
-    """Run a coroutine in the dedicated asyncio event loop."""
-    handler = _get_loop_handler()
-    return asyncio.run_coroutine_threadsafe(coro, handler.loop).result()
+    """Run a coroutine in the dedicated asyncio event loop.
+
+    If the caller is interrupted, such as by Ctrl-C, the coroutine is cancelled
+    and gets up to 5 s to clean up, such as removing its temporary files.
+    """
+    finished = Event()
+
+    async def run() -> T:
+        try:
+            return await coro
+        finally:
+            finished.set()
+
+    future = asyncio.run_coroutine_threadsafe(run(), _get_loop_handler().loop)
+    try:
+        return future.result()
+    except BaseException:
+        future.cancel()
+        finished.wait(5)
+        raise
 
 
-async def _get_filesize(
-    session: ClientSession,
+async def _gather(aws: Iterable[Awaitable[T]]) -> list[T]:
+    """Gather the results, cancelling and awaiting the rest once one fails.
+
+    The rest then finish before their session closes.
+    """
+    tasks = [asyncio.ensure_future(aw) for aw in aws]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _host_slots(limit_per_host: int) -> defaultdict[str | None, asyncio.Semaphore]:
+    """Create one semaphore per host, each allowing ``limit_per_host`` requests at a time.
+
+    A limit of 0 means no per-host limit, as in aiohttp, so each host gets
+    the session's total of ``MAX_CONCURRENT_CALLS``.
+    """
+    return defaultdict(partial(asyncio.Semaphore, limit_per_host or MAX_CONCURRENT_CALLS))
+
+
+async def _with_retries(
+    attempt: Callable[[], Awaitable[T]],
     url: StrOrURL,
-    timeout: ClientTimeout,
+    slots: defaultdict[str | None, asyncio.Semaphore],
     retries: int,
-) -> int:
-    """Get remote file size with retries."""
-    for attempt in range(retries):
-        result, error = await _try_once(_get_filesize_once(session, url, timeout))
-        if error is None:
-            return result  # type: ignore[return-value]
-        if attempt < retries - 1 and _is_retryable(error):
-            await _backoff_sleep(attempt)
+    timeout: float,
+    raise_status: bool,
+    method: RequestMethod = "get",
+) -> T | None:
+    """Run ``attempt`` up to ``retries`` times while it fails transiently.
+
+    Each attempt waits for a free slot of its host first, so its timeout
+    does not include the wait. The last failure raises ``ServiceError``,
+    or is logged as a warning and returns ``None`` when ``raise_status``
+    is False.
+    """
+    for n in range(retries):
+        try:
+            async with slots[URL(url).host]:
+                return await attempt()
+        except _LocalFileError as ex:
+            raise ex.error from None
+        except _HANDLED_EXCEPTIONS as ex:
+            error = ex
+        if n < retries - 1 and _is_retryable(error, method):
+            await _backoff_sleep(n, exc=error)
             continue
-        return -1
-    return -1
+        service_error = _service_error(error, url, n + 1, timeout)
+        if raise_status:
+            raise service_error from error
+        _logger.warning("%s", service_error)
+        return None
+    return None
+
+
+def _fallback_charset(_: ClientResponse, body: bytes) -> str:
+    """Pick the charset of a text body that declares none: UTF-8 if it decodes, else latin1."""
+    try:
+        body.decode("utf-8")
+    except UnicodeDecodeError:
+        return "latin1"
+    return "utf-8"
+
+
+def _client_session(limit_per_host: int, ssl: bool | SSLContext) -> ClientSession:
+    """Create a session for one batch of requests."""
+    connector = TCPConnector(limit_per_host=limit_per_host, limit=MAX_CONCURRENT_CALLS, ssl=ssl)
+    session = ClientSession(
+        connector=connector,
+        loop=_get_loop_handler().loop,
+        json_serialize=_json_serialize,
+        trust_env=True,
+        fallback_charset_resolver=_fallback_charset,
+    )
+    # aiohttp resends a GET whose connection drops before any response, doubling the
+    # attempts counted here. aiohttp's own test client turns it off with this private switch.
+    if hasattr(session, "_retry_connection"):
+        session._retry_connection = False  # pyright: ignore[reportPrivateUsage]
+    return session
 
 
 async def _filesize_session(
@@ -257,56 +597,26 @@ async def _filesize_session(
     ssl: bool | SSLContext,
     retries: int,
 ) -> list[int]:
-    """Download files concurrently."""
+    """Get remote file sizes concurrently, with -1 where the server gives no size."""
     client_timeout = ClientTimeout(
         total=timeout,  # total timeout
         connect=60,  # 60 seconds to establish connection
         sock_read=300,  # 5 minutes for socket read timeout
     )
-    connector = TCPConnector(
-        limit_per_host=limit_per_host,
-        ssl=ssl,
-        limit=MAX_CONCURRENT_CALLS,
-    )
-    async with ClientSession(
-        connector=connector,
-        loop=_get_loop_handler().loop,
-        json_serialize=_json_serialize,
-        trust_env=True,
-        raise_for_status=True,
-    ) as session:
-        tasks = [
-            asyncio.create_task(_get_filesize(session, url, client_timeout, retries))
+    slots = _host_slots(limit_per_host)
+    async with _client_session(limit_per_host, ssl) as session:
+        sizes = await _gather(
+            _with_retries(
+                partial(_get_filesize_once, session, url, client_timeout),
+                url,
+                slots,
+                retries,
+                timeout,
+                raise_status=True,
+            )
             for url in urls
-        ]
-        return await asyncio.gather(*tasks)
-
-
-async def _stream_file(
-    session: ClientSession,
-    url: StrOrURL,
-    filepath: Path,
-    chunk_size: int,
-    raise_status: bool,
-    timeout: ClientTimeout,
-    retries: int,
-) -> None:
-    """Stream the response to a file with retries.
-
-    Partial files from failed attempts are removed before retrying.
-    """
-    for attempt in range(retries):
-        _, error = await _try_once(_stream_file_once(session, url, filepath, chunk_size, timeout))
-        if error is None:
-            return
-        if await aiofiles.ospath.exists(filepath):
-            await aiofiles.os.unlink(filepath)
-        if attempt < retries - 1 and _is_retryable(error):
-            await _backoff_sleep(attempt)
-            continue
-        if raise_status:
-            raise ServiceError(str(error), str(url)) from error
-        return
+        )
+    return [-1 if size is None else size for size in sizes]
 
 
 async def _download_session(
@@ -320,32 +630,23 @@ async def _download_session(
     retries: int,
 ) -> None:
     """Download files concurrently."""
-    client_timeout = ClientTimeout(
-        total=timeout,  # total timeout
-        connect=60,  # 60 seconds to establish connection
-        sock_read=300,  # 5 minutes for socket read timeout
-    )
-    connector = TCPConnector(
-        limit_per_host=limit_per_host,
-        ssl=ssl,
-        limit=MAX_CONCURRENT_CALLS,
-    )
-    async with ClientSession(
-        connector=connector,
-        loop=_get_loop_handler().loop,
-        json_serialize=_json_serialize,
-        trust_env=True,
-        raise_for_status=True,
-    ) as session:
-        tasks = [
-            asyncio.create_task(
-                _stream_file(
-                    session, url, filepath, chunk_size, raise_status, client_timeout, retries
+    # No overall limit, so a large file that keeps arriving takes as long as it needs.
+    client_timeout = ClientTimeout(connect=timeout, sock_read=timeout)
+    slots = _host_slots(limit_per_host)
+    async with _client_session(limit_per_host, ssl) as session:
+        await _gather(
+            (
+                _with_retries(
+                    partial(_stream_file_once, session, url, filepath, chunk_size, client_timeout),
+                    url,
+                    slots,
+                    retries,
+                    timeout,
+                    raise_status,
                 )
+                for url, filepath in zip(urls, files, strict=True)
             )
-            for url, filepath in zip(urls, files, strict=False)
-        ]
-        await asyncio.gather(*tasks)
+        )
 
 
 def download(
@@ -361,6 +662,12 @@ def download(
 ) -> None:
     """Download multiple files concurrently by streaming their content to disk.
 
+    Each attempt streams to its own temporary ``<name>.<random>.part`` file
+    next to the target, which replaces the target only once complete and
+    keeps an existing target's permissions. A failed download leaves an
+    existing file unchanged, and concurrent downloads to one path each
+    publish a whole body, the last one to finish winning.
+
     Parameters
     ----------
     urls : list of str
@@ -370,30 +677,44 @@ def download(
     chunk_size : int, optional
         Size of the chunks to download, by default 1 MB.
     limit_per_host : int, optional
-        Maximum number of concurrent connections per host, by default 4.
-    timeout : int, optional
-        Request timeout in seconds, by default 10 minutes.
+        Maximum number of concurrent connections per host, by default 4, or 0 for
+        no per-host limit.
+    timeout : float, optional
+        Seconds to wait for a connection or for the next chunk of data, by
+        default 10 minutes. A download that keeps receiving data has no
+        overall time limit.
     ssl : bool or ssl.SSLContext, optional
         SSL configuration for the requests, by default True.
     raise_status : bool, optional
         Raise an exception if a request fails, by default True.
-        Otherwise, the exception is logged and the function continues.
+        Otherwise, the failure is logged as a warning and the function continues.
     retries : int, optional
-        Number of retry attempts for transient errors, by default 3.
+        Number of attempts per request for transient errors, by default
+        ``MAX_RETRIES`` (3, or the ``MAX_RETRIES`` environment variable).
+        A timeout is not retried, since the attempt already waited ``timeout``.
 
     Raises
     ------
     InputTypeError
         If urls and file_paths are not lists of the same size.
+        If any of file_paths is an existing directory.
+    InputValueError
+        If ``retries`` is less than 1.
     ServiceError
         If the request fails or response cannot be processed.
+    OSError
+        If a file cannot be written, such as on a full disk.
     """
+    _check_retries(retries)
     file_paths = [file_paths] if isinstance(file_paths, (str, Path)) else list(file_paths)
     file_paths = [Path(filepath) for filepath in file_paths]
     urls = [urls] if isinstance(urls, (str, URL)) else list(urls)
     if len(urls) != len(file_paths):
         msg = "urls/files_paths"
         raise InputTypeError(msg, "lists of the same size")
+    if dirs := [str(f) for f in file_paths if f.is_dir()]:
+        msg = "file_paths"
+        raise InputTypeError(msg, f"file paths; these are directories: {', '.join(dirs)}")
 
     for parent_dir in {f.parent for f in file_paths}:
         parent_dir.mkdir(parents=True, exist_ok=True)
@@ -433,13 +754,17 @@ def check_downloads(
     file_paths : pathlib.Path, str, or list of those
         Local paths to the downloaded files.
     limit_per_host : int, optional
-        Maximum number of concurrent connections per host, by default 4.
+        Maximum number of concurrent connections per host, by default 4, or 0 for
+        no per-host limit.
     timeout : float, optional
-        Request timeout in seconds, by default 10 minutes.
+        Request timeout in seconds, counted once the request gets one of its
+        host's ``limit_per_host`` slots, by default 10 minutes.
     ssl : bool or ssl.SSLContext, optional
         SSL configuration for the requests, by default True.
     retries : int, optional
-        Number of retry attempts for transient errors, by default 3.
+        Number of attempts per request for transient errors, by default
+        ``MAX_RETRIES`` (3, or the ``MAX_RETRIES`` environment variable).
+        A timeout is not retried, since the attempt already waited ``timeout``.
 
     Returns
     -------
@@ -452,7 +777,12 @@ def check_downloads(
     ------
     InputTypeError
         If ``urls`` and ``file_paths`` are not lists of the same size.
+    InputValueError
+        If ``retries`` is less than 1.
+    ServiceError
+        If a remote size cannot be fetched, so the files cannot be checked.
     """
+    _check_retries(retries)
     file_paths = [file_paths] if isinstance(file_paths, (str, Path)) else list(file_paths)
     file_paths = [Path(fp) for fp in file_paths]
     urls = [urls] if isinstance(urls, (str, URL)) else list(urls)
@@ -470,7 +800,7 @@ def check_downloads(
     )
     return {
         fp: remote
-        for (_, fp), remote in zip(existing, remote_sizes, strict=False)
+        for (_, fp), remote in zip(existing, remote_sizes, strict=True)
         if remote >= 0 and fp.stat().st_size != remote
     }
 
@@ -489,8 +819,10 @@ def unique_filename(
     ----------
     url : str
         The URL for the request.
-    params : dict, multidict.MultiDict, optional
-        Query parameters for the request, default is ``None``.
+    params : dict, multidict.MultiDict, or iterable of (key, value) pairs, optional
+        Query parameters for the request, default is ``None``. They are
+        added to any query ``url`` already has, as in the request itself.
+        The order of different keys does not change the name.
     data : dict, str, optional
         Data or JSON to include in the hash, default is ``None``.
     prefix : str, optional
@@ -506,56 +838,43 @@ def unique_filename(
     """
     url_obj = URL(url)
 
-    if params is not None and not isinstance(params, (dict, MultiDict)):
-        msg = "params"
-        raise InputTypeError(msg, "dict or multidict.MultiDict.")
-
     if not isinstance(data, (dict, str, type(None))):  # pyright: ignore[reportUnnecessaryIsInstance]
         msg = "data"
         raise InputTypeError(msg, "dict or str.")
 
-    if params:
-        params_obj = MultiDict(params)  # pyright: ignore[reportUnknownArgumentType]
-        url_obj = url_obj.with_query(params_obj)
-    params_str = str(url_obj.query or "")
+    if params is not None:
+        try:
+            extra = MultiDict(params)
+            if extra:
+                # Appended to the URL's own query, as aiohttp does for a request.
+                query = MultiDict(url_obj.query)
+                query.extend(extra)
+                url_obj = url_obj.with_query(query)
+        except (TypeError, ValueError) as ex:
+            msg = "params"
+            valid = (
+                "dict or multidict.MultiDict, or (key, value) pairs, of str, int, or float values"
+            )
+            raise InputTypeError(msg, valid) from ex
 
-    if isinstance(data, dict):
-        data_str = json.dumps(data, sort_keys=True, separators=(",", ":"))
-    else:
-        data_str = str(data or "")
-
+    # Sorted by key only, so a key's repeated values keep their order.
+    query = sorted(url_obj.query.items(), key=lambda item: item[0])
+    hash_input = json.dumps(
+        # The request target as sent: encoded, so a%2Fb and a/b stay apart, with the root
+        # path spelled out and no fragment.
+        [
+            str(url_obj.with_query(None).with_path(url_obj.raw_path, encoded=True)),
+            query,
+            data or None,
+        ],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     prefix_part = prefix or ""
-    hash_input = f"{url_obj.human_repr()}{params_str}{data_str}"
     hash_digest = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
     file_extension = file_extension.lstrip(".")
     file_extension = f".{file_extension}" if file_extension else ""
     return f"{prefix_part}{hash_digest}{file_extension}"
-
-
-async def _make_request(
-    session: ClientSession,
-    method: RequestMethod,
-    url: StrOrURL,
-    response_handler: _ResponseHandler,
-    raise_status: bool,
-    timeout: float,
-    retries: int,
-    **kwargs: Any,
-) -> ResponseT | None:
-    """Make a single HTTP request with retries."""
-    for attempt in range(retries):
-        result, error = await _try_once(  # pyright: ignore[reportUnknownVariableType]
-            _make_request_once(session, method, url, response_handler, timeout, **kwargs)  # pyright: ignore[reportUnknownArgumentType]
-        )
-        if error is None:
-            return result  # pyright: ignore[reportUnknownVariableType]
-        if attempt < retries - 1 and _is_retryable(error):
-            await _backoff_sleep(attempt)
-            continue
-        if raise_status:
-            raise ServiceError(str(error), str(url)) from error
-        return None
-    return None
 
 
 @overload
@@ -598,41 +917,32 @@ async def _batch_request(
     retries: int = MAX_RETRIES,
 ) -> list[ResponseT] | list[ResponseT | None]:
     """Execute multiple HTTP requests in parallel."""
-    connector = TCPConnector(limit_per_host=limit_per_host, limit=MAX_CONCURRENT_CALLS, ssl=ssl)
-    async with ClientSession(
-        connector=connector,
-        loop=_get_loop_handler().loop,
-        json_serialize=_json_serialize,
-        trust_env=True,
-        raise_for_status=True,
-        fallback_charset_resolver=lambda r, _: r.charset or "latin1",
-    ) as session:
-        if request_kwargs is None:
-            tasks = [
-                asyncio.create_task(
-                    _make_request(
-                        session, method, url, response_handler, raise_status, timeout, retries
-                    )
-                )
-                for url in urls
-            ]
-        else:
-            tasks = [
-                asyncio.create_task(
-                    _make_request(
+    no_kwargs: dict[str, Any] = {}
+    kwargs_list = [no_kwargs] * len(urls) if request_kwargs is None else request_kwargs
+    slots = _host_slots(limit_per_host)
+    async with _client_session(limit_per_host, ssl) as session:
+        return await _gather(  # pyright: ignore[reportUnknownVariableType]
+            (
+                _with_retries(
+                    partial(
+                        _make_request_once,
                         session,
                         method,
                         url,
                         response_handler,
-                        raise_status,
                         timeout,
-                        retries,
                         **kwargs,
-                    )
+                    ),
+                    url,
+                    slots,
+                    retries,
+                    timeout,
+                    raise_status,
+                    method,
                 )
-                for url, kwargs in zip(urls, request_kwargs, strict=False)
-            ]
-        return await asyncio.gather(*tasks)  # pyright: ignore[reportReturnType]
+                for url, kwargs in zip(urls, kwargs_list, strict=True)
+            )
+        )
 
 
 def _check_url_kwargs(
@@ -646,22 +956,30 @@ def _check_url_kwargs(
         raise InputTypeError(msg, "Iterable or Sequence")
 
     url_list = list(urls)
-    if any(not isinstance(url, str) for url in url_list):
+    if any(not isinstance(url, (str, URL)) for url in url_list):  # pyright: ignore[reportUnnecessaryIsInstance]
         msg = "urls"
-        raise InputTypeError(msg, "list of str")
+        raise InputTypeError(msg, "list of str or yarl.URL")
 
     if request_kwargs is None:
         kwargs_list = None
     elif isinstance(request_kwargs, dict) and all(isinstance(k, str) for k in request_kwargs):
+        if len(url_list) != 1:
+            msg = "request_kwargs"
+            raise InputTypeError(msg, "list of dict, one per URL, when urls has several URLs")
         kwargs_list = cast("list[dict[str, Any]]", [request_kwargs])
-    elif isinstance(request_kwargs, Iterable) and all(isinstance(k, dict) for k in request_kwargs):  # pyright: ignore[reportUnnecessaryIsInstance]
-        kwargs_list = cast("list[dict[str, Any]]", list(request_kwargs))  # pyright: ignore[reportUnknownArgumentType]
+    else:
+        items: list[Any] | None = (
+            list(request_kwargs)  # pyright: ignore[reportUnknownArgumentType]
+            if isinstance(request_kwargs, Iterable)  # pyright: ignore[reportUnnecessaryIsInstance]
+            else None
+        )
+        if items is None or not all(isinstance(k, dict) for k in items):
+            msg = "request_kwargs"
+            raise InputTypeError(msg, "list of dict, dict, or None")
+        kwargs_list = cast("list[dict[str, Any]]", items)
         if len(kwargs_list) != len(url_list):
             msg = "request_kwargs"
             raise InputTypeError(msg, "list of the same length as urls")
-    else:
-        msg = "request_kwargs"
-        raise InputTypeError(msg, "list of dict, dict, or None")
     return url_list, kwargs_list
 
 
@@ -676,23 +994,12 @@ def fetch(
     ssl: bool | SSLContext = True,
     raise_status: bool = True,
     retries: int = MAX_RETRIES,
-) -> (
-    str
-    | None
-    | bytes
-    | dict[str, Any]
-    | list[str]
-    | list[str | None]
-    | list[bytes]
-    | list[bytes | None]
-    | list[dict[str, Any]]
-    | list[dict[str, Any] | None]
-):
+) -> Any:  # The stub's overloads give the type for each return_type.
     """Fetch data from multiple URLs asynchronously.
 
     Parameters
     ----------
-    urls : str, list of str
+    urls : str, yarl.URL, or list of them
         URL(s) to fetch data from.
     return_type : {"text", "json", "binary"}
         Desired response format, which can be ``text``, ``json``, or ``binary``.
@@ -700,24 +1007,31 @@ def fetch(
         HTTP method to use, by default ``get``.
     request_kwargs : dict, list of dict, optional
         Keyword argument(s) for (each) request, by default ``None``.
-        If provided, must be the same length as ``urls``.
+        A dict applies to a single URL; for several URLs, pass a list of
+        dicts of the same length as ``urls``. Keys are those of
+        ``aiohttp.ClientSession.request`` except ``method``, ``url``, and
+        ``timeout``, which ``fetch`` sets itself.
     limit_per_host : int, optional
-        Maximum number of concurrent connections per host, by default 4
+        Maximum number of concurrent connections per host, by default 4, or 0 for
+        no per-host limit.
     timeout : int, optional
-        Request timeout in seconds, by default 2 minutes.
+        Request timeout in seconds, counted once the request gets one of its
+        host's ``limit_per_host`` slots, by default 2 minutes.
     ssl : bool or ssl.SSLContext, optional
         SSL configuration for the requests, by default True.
     raise_status : bool, optional
         Raise an exception if a request fails, by default True.
-        Otherwise, the exception is logged and the function continues.
+        Otherwise, the failure is logged as a warning and the function continues.
         The queries that failed will return ``None``.
     retries : int, optional
-        Number of retry attempts for transient errors, by default 3.
+        Number of attempts per request for transient errors, by default
+        ``MAX_RETRIES`` (3, or the ``MAX_RETRIES`` environment variable).
+        A timeout is not retried, since the attempt already waited ``timeout``.
 
     Returns
     -------
-    list of str, list of bytes, or list of dicts
-        The response data from the requests
+    str, bytes, any JSON value, or a list of them
+        The response data from the requests, a list when ``urls`` is a list.
 
     Raises
     ------
@@ -728,16 +1042,18 @@ def fetch(
     InputValueError
         If request_method is not ``get`` or ``post``
         If return_type is not ``text``, ``json``, or ``binary``
+        If ``retries`` is less than 1
     ServiceError
         If the request fails or response cannot be processed when ``raise_status=True``
     """
+    _check_retries(retries)
     if request_method not in ("get", "post"):
         msg = "request_method"
         raise InputValueError(msg, ("get", "post"))
 
     handlers: dict[ReturnType, _ResponseHandler] = {  # pyright: ignore[reportAssignmentType]
         "text": lambda r: r.text(),
-        "json": lambda r: r.json(),
+        "json": lambda r: r.json(content_type=None),
         "binary": lambda r: r.read(),
     }
 
@@ -748,12 +1064,13 @@ def fetch(
     url_list, kwargs_list = _check_url_kwargs(urls, request_kwargs)
 
     if kwargs_list is not None:
-        # Check if the request kwargs are valid
-        valid_kwds = signature(ClientSession._request)  # pyright: ignore[reportPrivateUsage]
-        not_found = [p for kwds in kwargs_list for p in kwds if p not in valid_kwds.parameters]
+        # fetch sets the method, URL, and timeout of each request itself.
+        params = signature(ClientSession._request).parameters  # pyright: ignore[reportPrivateUsage]
+        valid_kwds = [p for p in params if p not in ("self", "method", "str_or_url", "timeout")]
+        not_found = [p for kwds in kwargs_list for p in kwds if p not in valid_kwds]
         if not_found:
             invalids = f"request_kwds ({', '.join(not_found)})"
-            raise InputValueError(invalids, list(valid_kwds.parameters))
+            raise InputValueError(invalids, valid_kwds)
 
     if raise_status:
         resp: list[Any] = _run_in_event_loop(
@@ -783,6 +1100,213 @@ def fetch(
                 retries=retries,
             )
         )
+    if isinstance(urls, (str, URL)):
+        return resp[0]
+    return resp
+
+
+async def _fetch_response_once(
+    session: ClientSession,
+    method: RequestMethod,
+    url: StrOrURL,
+    response_handler: _ResponseHandler,
+    timeout: float,
+    **kwargs: Any,
+) -> Response:
+    """Single attempt that returns a Response regardless of HTTP status.
+
+    Body parsing failures (``ValueError`` from ``r.json()`` on a non-JSON
+    error page, ``UnicodeDecodeError`` on a malformed text body) are
+    swallowed and yield ``data=None`` — the status and headers are still
+    surfaced so the caller can act on them. Network-level failures
+    (connection drops mid-read, DNS errors, timeouts) are not swallowed
+    and propagate to the retry layer.
+    """
+    async with session.request(method, url, timeout=ClientTimeout(timeout), **kwargs) as response:
+        try:
+            body: Any = await response_handler(response)
+        except (UnicodeDecodeError, ValueError):
+            body = None
+        return Response(
+            data=body,
+            status=response.status,
+            headers=CIMultiDict(response.headers),
+        )
+
+
+async def _fetch_response(
+    session: ClientSession,
+    method: RequestMethod,
+    url: StrOrURL,
+    response_handler: _ResponseHandler,
+    timeout: float,
+    retries: int,
+    **kwargs: Any,
+) -> Response:
+    """Make a request with retries; return the final ``Response`` regardless of status.
+
+    Retries on retryable HTTP statuses (429, and 5xx except for POST) — honoring the server's
+    ``Retry-After`` header — and on retryable network exceptions. Network
+    errors that survive all retries are wrapped in :class:`ServiceError`.
+    """
+    for attempt in range(retries):
+        try:
+            resp = await _fetch_response_once(
+                session, method, url, response_handler, timeout, **kwargs
+            )
+        except _HANDLED_EXCEPTIONS as ex:
+            if attempt < retries - 1 and _is_retryable(ex, method):
+                await _backoff_sleep(attempt, exc=ex)
+                continue
+            raise ServiceError(str(ex), str(url)) from ex
+        if attempt < retries - 1 and _is_retryable_status(resp.status, method):
+            await _backoff_sleep(attempt, headers=resp.headers)
+            continue
+        return resp
+    msg = "unreachable: retry loop exited without returning or raising"
+    raise RuntimeError(msg)  # pragma: no cover
+
+
+async def _batch_response(
+    urls: list[StrOrURL],
+    method: RequestMethod,
+    response_handler: _ResponseHandler,
+    limit_per_host: int,
+    timeout: float,
+    ssl: bool | SSLContext,
+    request_kwargs: list[dict[str, Any]] | None,
+    retries: int = MAX_RETRIES,
+) -> list[Response]:
+    """Execute multiple requests concurrently, returning ``Response`` objects."""
+    connector = TCPConnector(limit_per_host=limit_per_host, limit=MAX_CONCURRENT_CALLS, ssl=ssl)
+    async with ClientSession(
+        connector=connector,
+        loop=_get_loop_handler().loop,
+        json_serialize=_json_serialize,
+        trust_env=True,
+        # NOTE: deliberately no raise_for_status — fetch_response surfaces
+        # all statuses to the caller.
+        fallback_charset_resolver=lambda r, _: r.charset or "latin1",
+    ) as session:
+        if request_kwargs is None:
+            tasks = [
+                asyncio.create_task(
+                    _fetch_response(session, method, url, response_handler, timeout, retries)
+                )
+                for url in urls
+            ]
+        else:
+            tasks = [
+                asyncio.create_task(
+                    _fetch_response(
+                        session,
+                        method,
+                        url,
+                        response_handler,
+                        timeout,
+                        retries,
+                        **kwargs,
+                    )
+                )
+                for url, kwargs in zip(urls, request_kwargs, strict=False)
+            ]
+        return await asyncio.gather(*tasks)
+
+
+def fetch_response(
+    urls: StrOrURL | Iterable[StrOrURL],
+    return_type: ReturnType,
+    *,
+    request_method: RequestMethod = "get",
+    request_kwargs: dict[str, Any] | Iterable[dict[str, Any]] | None = None,
+    limit_per_host: int = MAX_HOSTS,
+    timeout: float = TIMEOUT,
+    ssl: bool | SSLContext = True,
+    retries: int = MAX_RETRIES,
+) -> Response | list[Response]:
+    """Fetch URL(s) and return :class:`Response` objects with status and headers.
+
+    Unlike :func:`fetch`, ``fetch_response`` does **not** raise on HTTP
+    error status codes. The :class:`Response` object is returned regardless
+    of status; the caller decides what to do based on ``response.status``.
+    Retries are still applied to network errors and to retryable statuses
+    (5xx, 429) — ``Retry-After`` headers are honored when present.
+
+    Network errors (DNS, OS, timeout) that survive all retries are raised
+    as :class:`ServiceError`.
+
+    Parameters
+    ----------
+    urls : str or list of str
+        URL(s) to fetch.
+    return_type : {"text", "json", "binary"}
+        Body parser. Parse failures yield ``Response.data = None`` (status
+        and headers are still populated).
+    request_method : {"get", "post"}, optional
+        HTTP method, by default ``"get"``.
+    request_kwargs : dict or list of dict, optional
+        Per-request kwargs (e.g. ``{"params": ..., "headers": ..., "json": ...}``).
+        When given as a list, must match the length of ``urls``.
+    limit_per_host : int, optional
+        Maximum concurrent connections per host, by default 4.
+    timeout : float, optional
+        Per-request timeout in seconds, by default 120.
+    ssl : bool or ssl.SSLContext, optional
+        SSL configuration, by default ``True``.
+    retries : int, optional
+        Number of retry attempts for transient failures, by default 3.
+
+    Returns
+    -------
+    Response or list of Response
+        A single :class:`Response` for a single-URL input, otherwise a list.
+
+    Raises
+    ------
+    InputTypeError
+        If ``urls`` is not a str/iterable, or ``request_kwargs`` length
+        does not match ``urls``.
+    InputValueError
+        If ``request_method`` is not ``"get"``/``"post"`` or
+        ``return_type`` is not one of the accepted values.
+    ServiceError
+        If a network-level failure survives all retry attempts.
+    """
+    if request_method not in ("get", "post"):
+        msg = "request_method"
+        raise InputValueError(msg, ("get", "post"))
+
+    handlers: dict[ReturnType, _ResponseHandler] = {  # pyright: ignore[reportAssignmentType]
+        "text": lambda r: r.text(),
+        "json": lambda r: r.json(),
+        "binary": lambda r: r.read(),
+    }
+
+    if return_type not in handlers:
+        msg = "return_type"
+        raise InputValueError(msg, tuple(handlers))
+
+    url_list, kwargs_list = _check_url_kwargs(urls, request_kwargs)
+
+    if kwargs_list is not None:
+        valid_kwds = signature(ClientSession._request)  # pyright: ignore[reportPrivateUsage]
+        not_found = [p for kwds in kwargs_list for p in kwds if p not in valid_kwds.parameters]
+        if not_found:
+            invalids = f"request_kwds ({', '.join(not_found)})"
+            raise InputValueError(invalids, list(valid_kwds.parameters))
+
+    resp = _run_in_event_loop(
+        _batch_response(
+            url_list,
+            request_method,
+            handlers[return_type],
+            limit_per_host=limit_per_host,
+            timeout=timeout,
+            ssl=ssl,
+            request_kwargs=kwargs_list,
+            retries=retries,
+        )
+    )
     if isinstance(urls, (str, URL)):
         return resp[0]
     return resp

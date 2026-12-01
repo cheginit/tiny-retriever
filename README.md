@@ -31,8 +31,8 @@ TinyRetriever provides the following features:
 - **Unique Filenames**: Generate unique filenames based on query parameters
 - **Works in Jupyter Notebooks**: Easily use TinyRetriever in Jupyter notebooks without
     any additional setup or dependencies
-- **Automatic Retries**: Exponential backoff with jitter for transient errors (5xx, DNS
-    failures, timeouts)
+- **Automatic Retries**: Exponential backoff with jitter for transient errors (5xx,
+    failed or dropped connections, cut-off responses)
 - **Robust Error Handling**: Optional status raising and comprehensive error messages
 - **Performance Optimized**: Uses [`orjson`](https://github.com/ijl/orjson) when
     available for faster JSON serialization
@@ -87,6 +87,11 @@ paths = [Path("downloads", p) for p in paths]
 terry.download(urls, paths)
 ```
 
+Each attempt streams to its own temporary `<name>.<random>.part` file, which replaces
+the target only once complete and keeps an existing target's permissions. A failed
+download leaves an existing file unchanged, and concurrent downloads to one path each
+publish a whole body.
+
 ### Fetching Data
 
 ```python
@@ -113,6 +118,9 @@ if invalid:
 else:
     print("All files are valid!")
 ```
+
+`check_downloads` raises `ServiceError` when it cannot get a remote size, and skips a
+file whose server sends no `Content-Length`.
 
 ### Generate Unique Filenames
 
@@ -149,7 +157,8 @@ responses = terry.fetch(
 ### Error Handling
 
 ```python
-from tiny_retriever import fetch, ServiceError
+from tiny_retriever import fetch
+from tiny_retriever.exceptions import ServiceError
 
 try:
     responses = fetch(urls, return_type="json", raise_status=True)
@@ -157,10 +166,19 @@ except ServiceError as e:
     print(f"Request failed: {e}")
 ```
 
+For an HTTP error, the message quotes the start of the response body, and `e.status`
+holds the status code. `e.status` is `None` when the request got no response. `e.url`
+holds the requested URL.
+
 ### Retry Configuration
 
-All functions retry transient errors (5xx, DNS failures, timeouts) automatically with
-exponential backoff and jitter. You can control the number of attempts:
+All functions retry transient errors (5xx responses, failed or dropped connections,
+cut-off responses) automatically with exponential backoff and jitter. A timeout is
+reported as transient without a retry, since the request already waited the full
+timeout, and so is a 5xx response to a POST request, since the server may have acted on
+it. Other errors, such as 4xx responses and TLS or certificate failures, fail at once,
+and local file errors such as a full disk raise as they are. You can control the number
+of attempts:
 
 ```python
 # Retry up to 5 times on transient errors
@@ -174,11 +192,18 @@ terry.download(urls, paths, retries=1)
 
 TinyRetriever can be configured through environment variables and function parameters:
 
-- `MAX_CONCURRENT_CALLS`: Maximum number of concurrent requests (default: 10)
+- `MAX_CONCURRENT_CALLS`: Maximum concurrent requests per call (default: 10)
+- `MAX_RETRIES`: Attempts per request for transient errors (default: 3)
+- `BACKOFF_FACTOR`: Seconds before the first retry, doubling up to 30 (default: 0.5)
 - Default chunk size for downloads: 1 MB
-- Default timeout: 2 minutes for fetch, 10 minutes for download
-- Default connections per host: 4
-- Default retry attempts: 3
+- Default timeout: 2 minutes for a fetch request, and 10 minutes for a download to
+    connect or to receive its next chunk of data
+- Default connections per host: 4, and `limit_per_host=0` sets no per-host limit
+
+The environment variables are read once, when `tiny_retriever` is first imported, and an
+unusable value logs a warning and falls back to the default. A request that still fails
+with a transient error (5xx, timeout, connection) raises `ServiceError` saying to try
+again later.
 
 ## Contributing
 
