@@ -9,7 +9,6 @@
 [![CodeFactor](https://www.codefactor.io/repository/github/cheginit/tiny-retriever/badge)](https://www.codefactor.io/repository/github/cheginit/tiny-retriever)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit&logoColor=white)](https://github.com/pre-commit/pre-commit)
-[![Binder](https://mybinder.org/badge_logo.svg)](https://mybinder.org/v2/gh/cheginit/tiny-retriever/HEAD?labpath=docs%2Fexamples)
 
 TinyRetriever is a lightweight synchronous wrapper for
 [AIOHTTP](https://docs.aiohttp.org/en/stable/) that abstracts away the complexities of
@@ -224,7 +223,7 @@ again later.
 ## Contributing
 
 We welcome contributions! Please see the
-[contributing](https://cheginit.github.io/tiny-retriever/CONTRIBUTING/) section for
+[contributing](https://cheginit.github.io/tiny-retriever/contributing/) section for
 guidelines and instructions.
 
 ## License

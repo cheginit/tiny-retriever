@@ -45,8 +45,6 @@ class InputValueError(Exception):
         Name of the input parameter
     valid_inputs : tuple
         List of valid inputs
-    given : str, optional
-        The given input, defaults to None.
     """
 
     def __init__(
@@ -68,8 +66,6 @@ class InputTypeError(Exception):
         Name of the function argument
     valid_type : str
         The valid type of the argument
-    example : str, optional
-        An example of a valid form of the argument, defaults to None.
     """
 
     def __init__(self, arg: str, valid_type: str) -> None:
