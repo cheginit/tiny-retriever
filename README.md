@@ -35,7 +35,7 @@ TinyRetriever provides the following features:
 - **Automatic Retries**: Exponential backoff with jitter for transient errors (5xx,
     failed or dropped connections, cut-off responses)
 - **Robust Error Handling**: Optional status raising and comprehensive error messages
-- **Performance Optimized**: Uses [`orjson`](https://github.com/ijl/orjson) when
+- **Performance Optimized**: Uses [`msgspec`](https://github.com/jcrist/msgspec) when
     available for faster JSON serialization
 
 TinyRetriever does not use `nest-asyncio`, instead it creates and manages a dedicated

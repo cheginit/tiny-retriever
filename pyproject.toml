@@ -46,8 +46,8 @@ optional-dependencies.dev = [
   "ipywidgets",
   "mapclassify",
   "matplotlib",
+  "msgspec>=0.20,<1",
   "numpy>=2",
-  "orjson",
   "pytest",
   "pytest-aiohttp",
   "pytest-asyncio",
@@ -64,7 +64,7 @@ optional-dependencies.docs = [
   "ruff",
 ]
 optional-dependencies.json = [
-  "orjson",
+  "msgspec>=0.20,<1",
 ]
 optional-dependencies.lint = [
   "codespell",

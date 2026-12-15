@@ -54,16 +54,21 @@ from yarl import URL
 
 from tiny_retriever.exceptions import InputTypeError, InputValueError, ServiceError
 
-HAS_ORJSON = importlib.util.find_spec("orjson") is not None
+HAS_MSGSPEC = importlib.util.find_spec("msgspec") is not None
 _logger = logging.getLogger(__name__)
 
 
 def _json_serialize(obj: Any) -> str:
-    """Serialize an object to a JSON string, using orjson when available."""
-    if HAS_ORJSON:
-        import orjson
+    """Serialize an object to a JSON string, using msgspec when available.
 
-        return orjson.dumps(obj).decode()
+    Whatever msgspec cannot encode, such as a ``str`` subclass or a ``None``
+    key, goes to ``json.dumps``.
+    """
+    if HAS_MSGSPEC:
+        import msgspec
+
+        with contextlib.suppress(TypeError):
+            return msgspec.json.encode(obj).decode()
     return json.dumps(obj)
 
 
