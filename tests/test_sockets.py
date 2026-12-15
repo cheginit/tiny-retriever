@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import gzip
 import os
+import random
 import signal
 import sys
 import threading
@@ -16,7 +18,7 @@ import pytest
 from aiohttp import ServerFingerprintMismatch, web
 
 from tiny_retriever import check_downloads, download, fetch
-from tiny_retriever.exceptions import ServiceError
+from tiny_retriever.exceptions import InputValueError, ServiceError
 from tiny_retriever.tiny_retriever import _get_loop_handler, _host_slots, _replace, _with_retries
 
 
@@ -432,3 +434,214 @@ class TestPermanentErrors:
             asyncio.run(_with_retries(mismatch, url, _host_slots(4), 3, 1, raise_status=True))
         assert "try again later" not in str(err.value)
         assert (calls, backoffs) == ([1], [])
+
+
+_BODY = random.Random(0).randbytes(10240)  # No repeats, so a misplaced range shows
+
+
+def _ranged(body=_BODY, etag='"v1"', *, if_range=True):
+    """Serve ``body`` as S3 does: 206 for one byte range, unless If-Range names another ETag."""
+
+    async def handler(request):
+        rng = request.http_range
+        if rng.start is not None and rng.start >= len(body):
+            return web.Response(status=416, headers={"Content-Range": f"bytes */{len(body)}"})
+        if rng.start is None or (if_range and request.headers.get("If-Range", etag) != etag):
+            return web.Response(body=body, headers={"ETag": etag})
+        stop = min(rng.stop or len(body), len(body))
+        headers = {"ETag": etag, "Content-Range": f"bytes {rng.start}-{stop - 1}/{len(body)}"}
+        return web.Response(status=206, body=body[rng.start : stop], headers=headers)
+
+    return handler
+
+
+def _recorded(handler, seen):
+    """Record the Range and If-Range headers of each request before ``handler`` answers it."""
+
+    async def record(request):
+        seen.append((request.headers.get("Range"), request.headers.get("If-Range")))
+        return await handler(request)
+
+    return record
+
+
+async def _whole(request):
+    return web.Response(body=_BODY)
+
+
+async def _whole_unsized(request):
+    resp = web.StreamResponse()
+    resp.enable_chunked_encoding()
+    await resp.prepare(request)
+    await resp.write(_BODY)
+    return resp
+
+
+def _probe_answer(**kwargs):
+    """Answer a range request with a ``web.Response(**kwargs)`` and any other with the whole file."""
+
+    async def handler(request):
+        return web.Response(**kwargs) if "Range" in request.headers else web.Response(body=_BODY)
+
+    return handler
+
+
+class TestRanges:
+    def test_ranges_assemble_the_file_and_replace_the_target(self, server, tmp_path):
+        seen = []
+        server.handlers["f"] = _recorded(_ranged(), seen)
+        fp = tmp_path / "out.bin"
+        fp.write_bytes(b"cached")
+        download(server.url("f"), fp, parts=4, chunk_size=1024)
+        assert fp.read_bytes() == _BODY
+        assert list(tmp_path.iterdir()) == [fp]
+        assert seen[0] == ("bytes=0-0", None)
+        assert sorted(seen[1:]) == [
+            (f"bytes={s}-{s + 2559}", '"v1"') for s in (0, 2560, 5120, 7680)
+        ]
+        # A target of the right size is kept after the first-byte request.
+        server.hits.clear()
+        download(server.url("f"), fp, parts=4, chunk_size=1024)
+        assert server.hits["f"] == 1
+
+    def test_no_range_is_smaller_than_a_chunk(self, server, tmp_path):
+        seen = []
+        server.handlers["f"] = _recorded(_ranged(), seen)
+        download(server.url("f"), tmp_path / "a.bin", parts=8, chunk_size=4096)
+        assert sorted(r for r, _ in seen[1:]) == ["bytes=0-5119", "bytes=5120-10239"]
+        seen.clear()
+        download(server.url("f"), tmp_path / "b.bin", parts=8, chunk_size=8192)
+        assert [r for r, _ in seen] == ["bytes=0-0", None]
+        assert (tmp_path / "a.bin").read_bytes() == (tmp_path / "b.bin").read_bytes() == _BODY
+
+    @pytest.mark.parametrize(
+        "handler",
+        [
+            _whole,
+            _whole_unsized,
+            _probe_answer(status=206, body=b"x"),
+            _probe_answer(status=206, body=b"x", headers={"Content-Range": "bytes 0-0/*"}),
+            _probe_answer(
+                status=206,
+                body=gzip.compress(_BODY[:1]),
+                headers={"Content-Range": f"bytes 0-0/{len(_BODY)}", "Content-Encoding": "gzip"},
+            ),
+        ],
+        ids=["range ignored", "no length", "no Content-Range", "unknown size", "encoded body"],
+    )
+    def test_a_file_the_server_will_not_split_downloads_whole(self, server, tmp_path, handler):
+        seen = []
+        server.handlers["f"] = _recorded(handler, seen)
+        fp = tmp_path / "out.bin"
+        download(server.url("f"), fp, parts=4, chunk_size=1024)
+        assert fp.read_bytes() == _BODY
+        assert [r for r, _ in seen] == ["bytes=0-0", None]
+        assert list(tmp_path.iterdir()) == [fp]
+
+    def test_an_empty_file_downloads_whole(self, server, tmp_path):
+        seen = []
+        server.handlers["f"] = _recorded(_ranged(b""), seen)
+        fp = tmp_path / "out.bin"
+        download(server.url("f"), fp, parts=4, chunk_size=1024)
+        assert fp.read_bytes() == b""
+        assert [r for r, _ in seen] == ["bytes=0-0", None]
+
+    def test_a_failed_range_is_retried_alone(self, server, tmp_path, backoffs):
+        seen, ranged = [], _ranged()
+
+        async def flaky(request):
+            if seen.count(("bytes=5120-10239", '"v1"')) == 1 and seen[-1][0] == "bytes=5120-10239":
+                return web.Response(status=503)
+            return await ranged(request)
+
+        server.handlers["f"] = _recorded(flaky, seen)
+        fp = tmp_path / "out.bin"
+        download(server.url("f"), fp, parts=2, chunk_size=1024)
+        assert fp.read_bytes() == _BODY
+        assert sorted(r for r, _ in seen) == [
+            "bytes=0-0",
+            "bytes=0-5119",
+            "bytes=5120-10239",
+            "bytes=5120-10239",
+        ]
+        assert backoffs == [0]
+
+    @pytest.mark.parametrize(
+        ("body", "cut", "error"),
+        [
+            (_BODY[5120:6000], False, "range size does not match"),
+            (_BODY[5120:6000], True, r"\(2 attempts failed\)"),
+            # Longer than its range and cut off: refused before the extra bytes reach the next range.
+            (_BODY[5120:] + b"x" * 500, True, "longer than"),
+        ],
+        ids=["short body", "dropped connection", "long body"],
+    )
+    def test_a_wrong_size_range_fails_and_keeps_the_target(
+        self, server, tmp_path, body, cut, error
+    ):
+        ranged = _ranged()
+
+        async def wrong_size(request):
+            if request.headers.get("Range") != "bytes=5120-10239":
+                return await ranged(request)
+            headers = {"ETag": '"v1"', "Content-Range": f"bytes 5120-10239/{len(_BODY)}"}
+            if not cut:
+                return web.Response(status=206, body=body, headers=headers)
+            size = str(len(body) + 1000)
+            resp = web.StreamResponse(status=206, headers={**headers, "Content-Length": size})
+            await resp.prepare(request)
+            await resp.write(body)
+            await asyncio.sleep(0.1)  # Lets the client read the body before the hang-up.
+            request.transport.close()
+            return resp
+
+        server.handlers["f"] = wrong_size
+        fp = tmp_path / "out.bin"
+        fp.write_bytes(b"cached")
+        with pytest.raises(ServiceError, match=error):
+            download(server.url("f"), fp, parts=2, chunk_size=1024, retries=2)
+        download(server.url("f"), fp, parts=2, chunk_size=1024, retries=2, raise_status=False)
+        assert fp.read_bytes() == b"cached"
+        assert list(tmp_path.iterdir()) == [fp]
+
+    @pytest.mark.parametrize(
+        ("etags", "if_range"),
+        [(('"v1"', '"v2"'), True), (('"v1"', '"v2"'), False), (('W/"v1"', 'W/"v2"'), True)],
+        ids=["If-Range", "ETag", "weak ETag"],
+    )
+    def test_a_file_that_changes_mid_download_is_fetched_whole_again(
+        self, server, tmp_path, etags, if_range
+    ):
+        old, new = _ranged(etag=etags[0]), _ranged(_BODY[::-1], etags[1], if_range=if_range)
+
+        async def changing(request):
+            # The file changes once the first-byte request and the first range are served.
+            return await (old if server.hits["f"] <= 2 else new)(request)
+
+        server.handlers["f"] = changing
+        fp = tmp_path / "out.bin"
+        download(server.url("f"), fp, parts=2, chunk_size=1024)
+        assert fp.read_bytes() == _BODY[::-1]
+        assert list(tmp_path.iterdir()) == [fp]
+
+    def test_ranges_share_the_host_limit(self, server, tmp_path):
+        ranged, active, peak = _ranged(), [0], [0]
+
+        async def slow(request):
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+            try:
+                await asyncio.sleep(0.05)
+                return await ranged(request)
+            finally:
+                active[0] -= 1
+
+        server.handlers["f"] = slow
+        fp = tmp_path / "out.bin"
+        download(server.url("f"), fp, parts=8, chunk_size=1024, limit_per_host=2)
+        assert fp.read_bytes() == _BODY
+        assert peak[0] == 2
+
+    def test_fewer_than_one_part_is_rejected(self, tmp_path):
+        with pytest.raises(InputValueError, match=r"parts \(0\)"):
+            download("http://127.0.0.1/f", tmp_path / "out.bin", parts=0)
