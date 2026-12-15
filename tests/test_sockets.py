@@ -10,6 +10,7 @@ import random
 import signal
 import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import aiofiles.os
@@ -19,7 +20,13 @@ from aiohttp import ServerFingerprintMismatch, web
 
 from tiny_retriever import check_downloads, download, fetch
 from tiny_retriever.exceptions import InputValueError, ServiceError
-from tiny_retriever.tiny_retriever import _get_loop_handler, _host_slots, _replace, _with_retries
+from tiny_retriever.tiny_retriever import (
+    _close_part,
+    _get_loop_handler,
+    _host_slots,
+    _replace,
+    _with_retries,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -166,6 +173,25 @@ class TestCompression:
         assert check_downloads(server.url("csv"), fp) == {}
 
 
+_BODY = random.Random(0).randbytes(10240)  # No repeats, so a misplaced range shows
+
+
+def _ranged(body=_BODY, etag='"v1"', *, if_range=True):
+    """Serve ``body`` as S3 does: 206 for one byte range, unless If-Range names another ETag."""
+
+    async def handler(request):
+        rng = request.http_range
+        if rng.start is not None and rng.start >= len(body):
+            return web.Response(status=416, headers={"Content-Range": f"bytes */{len(body)}"})
+        if rng.start is None or (if_range and request.headers.get("If-Range", etag) != etag):
+            return web.Response(body=body, headers={"ETag": etag})
+        stop = min(rng.stop or len(body), len(body))
+        headers = {"ETag": etag, "Content-Range": f"bytes {rng.start}-{stop - 1}/{len(body)}"}
+        return web.Response(status=206, body=body[rng.start : stop], headers=headers)
+
+    return handler
+
+
 class TestTemporaryFiles:
     def test_concurrent_downloads_to_one_path_publish_whole_bodies(
         self, server, tmp_path, monkeypatch
@@ -217,30 +243,66 @@ class TestTemporaryFiles:
                 asyncio.run(_replace(part, target))
         assert len(seen) == calls
 
-    def test_open_cancelled_in_its_thread_leaves_no_file(self, server, tmp_path, monkeypatch):
-        entered, gate, done = threading.Event(), threading.Event(), threading.Event()
-        real_open = aiofiles.threadpool.sync_open
+    @pytest.mark.parametrize("parts", [1, 2], ids=["one stream", "ranges"])
+    @pytest.mark.parametrize("opened_first", [False, True], ids=["before open", "after open"])
+    def test_cancelled_open_leaves_no_file_or_handle(
+        self, server, tmp_path, monkeypatch, parts, opened_first
+    ):
+        entered, gate, handles, open_at_unlink = threading.Event(), threading.Event(), [], []
+        real_open, real_unlink = aiofiles.threadpool.sync_open, Path.unlink
 
         def gated_open(file, *args, **kwargs):
+            if opened_first:
+                handles.append(real_open(file, *args, **kwargs))
             entered.set()
             gate.wait(2)
-            try:
-                return real_open(file, *args, **kwargs)
-            finally:
-                done.set()
+            if not opened_first:
+                handles.append(real_open(file, *args, **kwargs))
+            return handles[-1]
+
+        def recorded_unlink(path, *args, **kwargs):
+            # An open handle makes the removal fail on Windows.
+            open_at_unlink.append(any(not h.closed for h in handles))
+            return real_unlink(path, *args, **kwargs)
 
         async def missing(request):
             await asyncio.to_thread(entered.wait, 2)
+            # The open finishes only after the 404 has cancelled the other download.
+            threading.Timer(0.2, gate.set).start()
             return web.Response(status=404)
 
-        server.handlers.update(ok=_ok, missing=missing)
+        server.handlers.update(ok=_ok if parts == 1 else _ranged(), missing=missing)
         monkeypatch.setattr(aiofiles.threadpool, "sync_open", gated_open)
-        # The 404 cancels the other download while its open waits at the gate.
+        monkeypatch.setattr(Path, "unlink", recorded_unlink)
         with pytest.raises(ServiceError, match="404"):
-            download([server.url("ok"), server.url("missing")], [tmp_path / "a", tmp_path / "b"])
-        gate.set()
-        assert done.wait(2)
+            download(
+                [server.url("ok"), server.url("missing")],
+                [tmp_path / "a", tmp_path / "b"],
+                parts=parts,
+                chunk_size=1024,
+            )
+        assert open_at_unlink == [False]
+        assert all(h.closed for h in handles)
         assert list(tmp_path.iterdir()) == []
+
+    def test_a_close_finishes_before_its_cancellations(self):
+        closed = []
+
+        class SlowClose:
+            async def close(self):
+                await asyncio.sleep(0.1)
+                closed.append(True)
+
+        async def cancel_twice():
+            task = asyncio.ensure_future(_close_part(SlowClose()))
+            for _ in range(2):
+                await asyncio.sleep(0.01)
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert closed == [True]
+
+        asyncio.run(cancel_twice())
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
     def test_new_files_follow_the_umask_and_replaced_files_keep_their_mode(self, server, tmp_path):
@@ -434,25 +496,6 @@ class TestPermanentErrors:
             asyncio.run(_with_retries(mismatch, url, _host_slots(4), 3, 1, raise_status=True))
         assert "try again later" not in str(err.value)
         assert (calls, backoffs) == ([1], [])
-
-
-_BODY = random.Random(0).randbytes(10240)  # No repeats, so a misplaced range shows
-
-
-def _ranged(body=_BODY, etag='"v1"', *, if_range=True):
-    """Serve ``body`` as S3 does: 206 for one byte range, unless If-Range names another ETag."""
-
-    async def handler(request):
-        rng = request.http_range
-        if rng.start is not None and rng.start >= len(body):
-            return web.Response(status=416, headers={"Content-Range": f"bytes */{len(body)}"})
-        if rng.start is None or (if_range and request.headers.get("If-Range", etag) != etag):
-            return web.Response(body=body, headers={"ETag": etag})
-        stop = min(rng.stop or len(body), len(body))
-        headers = {"ETag": etag, "Content-Range": f"bytes {rng.start}-{stop - 1}/{len(body)}"}
-        return web.Response(status=206, body=body[rng.start : stop], headers=headers)
-
-    return handler
 
 
 def _recorded(handler, seen):

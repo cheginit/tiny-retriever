@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Iterator
     from ssl import SSLContext
 
+    from aiofiles.threadpool.binary import AsyncBufferedIOBase
     from aiohttp import ClientResponse
     from aiohttp.typedefs import StrOrURL
 
@@ -342,6 +343,39 @@ async def _replace(part: Path, filepath: Path) -> None:
     await aiofiles.os.replace(part, filepath)
 
 
+async def _wait_out(task: asyncio.Future[Any]) -> bool:
+    """Wait for ``task`` to finish even when cancelled meanwhile, and say whether it was."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait([task])
+        except asyncio.CancelledError:  # noqa: PERF203
+            cancelled = True
+    return cancelled
+
+
+async def _close_part(file: AsyncBufferedIOBase) -> None:
+    """Close ``file``, finishing the close before a cancellation goes on."""
+    closing = asyncio.ensure_future(file.close())
+    if await _wait_out(closing):
+        raise asyncio.CancelledError
+    closing.result()
+
+
+async def _open_part(part: Path) -> AsyncBufferedIOBase:
+    """Open ``part`` to write in, finishing the open and closing it when cancelled.
+
+    A handle left open would make removing ``part`` fail on Windows.
+    """
+    # No O_CREAT, so an open that outlives its cancellation cannot recreate the file.
+    opening = asyncio.ensure_future(aiofiles.open(part, "r+b"))
+    if await _wait_out(opening):
+        if not opening.cancelled() and opening.exception() is None:
+            await _close_part(opening.result())
+        raise asyncio.CancelledError
+    return opening.result()
+
+
 async def _publish(part: Path, filepath: Path) -> None:
     """Move a complete ``part`` over ``filepath``."""
     # The replaced file's permissions carry over, so a private file stays private;
@@ -385,8 +419,7 @@ async def _stream_file_once(
         try:
             written = 0
             with _local_file_ops():
-                # No O_CREAT, so an open that outlives its cancellation cannot recreate the file.
-                file = await aiofiles.open(part, "r+b")
+                file = await _open_part(part)
             try:
                 async for chunk in response.content.iter_chunked(chunk_size):
                     with _local_file_ops():
@@ -394,7 +427,7 @@ async def _stream_file_once(
                     written += len(chunk)
             finally:
                 with _local_file_ops():
-                    await file.close()
+                    await _close_part(file)
             if remote_size > 0 and written != remote_size:
                 msg = f"Downloaded file size does not match expected size ({written} != {remote_size})"
                 raise ValueError(msg)
@@ -733,8 +766,7 @@ async def _download_ranges(
     part = _new_part(filepath)
     try:
         # One handle for all ranges, closed before the part file is checked or removed.
-        # No O_CREAT, so an open that outlives its cancellation cannot recreate the file.
-        file = await aiofiles.open(part, "r+b")
+        file = await _open_part(part)
         lock = asyncio.Lock()
 
         async def write_at(offset: int, data: bytes) -> None:
@@ -768,7 +800,7 @@ async def _download_ranges(
         except _RangesRefused:
             return False
         finally:
-            await file.close()
+            await _close_part(file)
         written = (await aiofiles.os.stat(part)).st_size
         if written != size:
             msg = f"Downloaded file size does not match expected size ({written} != {size})"
