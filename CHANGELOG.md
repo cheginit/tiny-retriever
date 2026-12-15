@@ -7,6 +7,50 @@ changes by Keep a Changelog headings. This project follows
 
 <!-- towncrier release notes start -->
 
+## v0.5.0 (2026-12-15)
+
+This release downloads large files as concurrent byte ranges, requires Python 3.12 or
+newer, and encodes JSON request bodies with msgspec in place of orjson.
+`fetch_response()` now waits for host slots and shares the session settings and batch
+cancellation of `fetch()`.
+
+### New Features
+
+- `download(..., parts=N)` downloads each file as up to N byte ranges at once on servers
+    that answer range requests, and as one stream on servers that do not. The ranges
+    share the host's `limit_per_host` connections, and `parts=16, limit_per_host=8` cut
+    a 687 MB download from about 19 s to about 10 s
+    ([#29](https://github.com/cheginit/tiny-retriever/pull/29)).
+- The `json` extra installs msgspec to encode JSON request bodies; whatever msgspec
+    cannot encode goes to `json.dumps`. orjson is no longer used
+    ([#30](https://github.com/cheginit/tiny-retriever/pull/30)).
+
+### Breaking Changes
+
+- tiny-retriever requires Python 3.12 or newer, with aiohttp 3.9, multidict 6.0.5, and
+    yarl 1.9.3 or newer ([#30](https://github.com/cheginit/tiny-retriever/pull/30)).
+
+### Bug Fixes
+
+- A cancelled download finishes opening or closing its temporary `.part` file before
+    removing it, so the file no longer stays behind on Windows
+    ([#29](https://github.com/cheginit/tiny-retriever/pull/29)).
+- On Python 3.12, a local `TimeoutError`, such as from a stalled network drive, reaches
+    the caller as raised, with its `filename` and cause
+    ([#30](https://github.com/cheginit/tiny-retriever/pull/30)).
+- `fetch_response()` starts each request's timeout once the request gets one of its
+    host's `limit_per_host` slots, so a request waiting for a connection to its host no
+    longer times out before it is sent
+    ([#32](https://github.com/cheginit/tiny-retriever/pull/32)).
+- `fetch_response()` decodes text without a declared charset as UTF-8 before Latin-1,
+    sends each attempt once, and cancels the rest of its batch when one request fails,
+    as `fetch()` does ([#32](https://github.com/cheginit/tiny-retriever/pull/32)).
+
+### Internal Changes
+
+- The changelog is kept with towncrier, the docs build with zensical and deploy to
+    GitHub Pages, and CI runs lint, type checks, and a dependency audit.
+
 ## v0.4.0 (2026-12-01)
 
 ### Added
