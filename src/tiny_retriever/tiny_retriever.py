@@ -68,7 +68,7 @@ def _json_serialize(obj: Any) -> str:
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Iterator
+    from collections.abc import Awaitable, Callable, Coroutine, Generator
     from ssl import SSLContext
 
     from aiofiles.threadpool.binary import AsyncBufferedIOBase
@@ -166,7 +166,7 @@ class _LocalFileError(Exception):
 
 
 @contextlib.contextmanager
-def _local_file_ops() -> Iterator[None]:
+def _local_file_ops() -> Generator[None]:
     """Mark the errors raised inside as local, such as a TimeoutError of a network drive."""
     try:
         yield
