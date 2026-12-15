@@ -30,6 +30,7 @@ from typing import (
     Any,
     Literal,
     Protocol,
+    TypeVar,
     cast,
     overload,
 )
@@ -79,7 +80,9 @@ if TYPE_CHECKING:
     from aiohttp import ClientResponse
     from aiohttp.typedefs import StrOrURL
 
-    from tiny_retriever.tiny_retriever import RequestMethod, ResponseT, ReturnType
+    ResponseT = TypeVar("ResponseT", str, bytes, dict[str, Any])
+    ReturnType = Literal["text", "json", "binary"]
+    RequestMethod = Literal["get", "post"]
 
 __all__ = [
     "Response",
