@@ -19,7 +19,7 @@ import sys
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from functools import partial
 from inspect import signature
@@ -30,7 +30,6 @@ from typing import (
     Any,
     Literal,
     Protocol,
-    TypeVar,
     cast,
     overload,
 )
@@ -81,8 +80,6 @@ if TYPE_CHECKING:
     from aiohttp.typedefs import StrOrURL
 
     from tiny_retriever.tiny_retriever import RequestMethod, ResponseT, ReturnType
-
-    T = TypeVar("T")
 
 __all__ = [
     "Response",
@@ -235,7 +232,7 @@ def _retry_after_seconds(
         target = parsedate_to_datetime(raw)
     except (TypeError, ValueError):
         return None
-    return max((target - datetime.now(timezone.utc)).total_seconds(), 0.0)
+    return max((target - datetime.now(UTC)).total_seconds(), 0.0)
 
 
 async def _backoff_sleep(
@@ -294,7 +291,7 @@ async def _check_status(response: ClientResponse) -> None:
     cause: Exception | None = None
     try:
         excerpt = (await response.content.read(_EXCERPT_BYTES)).decode(errors="replace").strip()
-    except (ClientError, asyncio.TimeoutError) as err:
+    except (TimeoutError, ClientError) as err:
         # The status is known, so a body that fails to arrive only loses the excerpt.
         excerpt, cause = "", err
     if excerpt:
@@ -338,7 +335,7 @@ async def _replace(part: Path, filepath: Path) -> None:
     for delay in (0.05, 0.1, 0.2, 0.4):
         try:
             await aiofiles.os.replace(part, filepath)
-        except PermissionError:  # noqa: PERF203
+        except PermissionError:
             # Windows denies a replace while another replace or an open handle holds the target.
             if sys.platform != "win32":
                 raise
@@ -354,7 +351,7 @@ async def _wait_out(task: asyncio.Future[Any]) -> bool:
     while not task.done():
         try:
             await asyncio.wait([task])
-        except asyncio.CancelledError:  # noqa: PERF203
+        except asyncio.CancelledError:
             cancelled = True
     return cancelled
 
@@ -597,7 +594,7 @@ def _get_loop_handler() -> _AsyncLoopThread:
     return _AsyncLoopThread.get_instance()
 
 
-def _run_in_event_loop(coro: Coroutine[Any, Any, T]) -> T:
+def _run_in_event_loop[T](coro: Coroutine[Any, Any, T]) -> T:
     """Run a coroutine in the dedicated asyncio event loop.
 
     If the caller is interrupted, such as by Ctrl-C, the coroutine is cancelled
@@ -626,7 +623,7 @@ def _run_in_event_loop(coro: Coroutine[Any, Any, T]) -> T:
     return cast("T", result)
 
 
-async def _gather(aws: Iterable[Awaitable[T]]) -> list[T]:
+async def _gather[T](aws: Iterable[Awaitable[T]]) -> list[T]:
     """Gather the results, cancelling and awaiting the rest once one fails.
 
     The rest then finish before their session closes.
@@ -649,7 +646,7 @@ def _host_slots(limit_per_host: int) -> defaultdict[str | None, asyncio.Semaphor
     return defaultdict(partial(asyncio.Semaphore, limit_per_host or MAX_CONCURRENT_CALLS))
 
 
-async def _with_retries(
+async def _with_retries[T](
     attempt: Callable[[], Awaitable[T]],
     url: StrOrURL,
     slots: defaultdict[str | None, asyncio.Semaphore],

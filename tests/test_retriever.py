@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import tempfile
+from datetime import UTC
 from pathlib import Path
 
 import pytest
@@ -194,8 +195,8 @@ class TestFetchErrorHandling:
 
     def test_timeout_raises_service_error(self):
         with aioresponses() as m:
-            m.get("http://example.com/slow", exception=asyncio.TimeoutError())
-            m.get("http://example.com/slow", exception=asyncio.TimeoutError())
+            m.get("http://example.com/slow", exception=TimeoutError())
+            m.get("http://example.com/slow", exception=TimeoutError())
             with pytest.raises(ServiceError):
                 fetch("http://example.com/slow", "text", retries=1)
             assert fetch("http://example.com/slow", "text", raise_status=False, retries=1) is None
@@ -483,7 +484,6 @@ class TestDownloadRetry:
 
 class TestBackoffSleep:
     def test_backoff_sleeps_with_exponential_delay(self):
-        import asyncio
         from unittest.mock import AsyncMock, patch
 
         from tiny_retriever.tiny_retriever import _backoff_sleep
@@ -497,7 +497,6 @@ class TestBackoffSleep:
             assert 1.0 <= delay < 1.5
 
     def test_backoff_respects_maximum(self):
-        import asyncio
         from unittest.mock import AsyncMock, patch
 
         from tiny_retriever.tiny_retriever import _backoff_sleep
@@ -724,7 +723,6 @@ class TestRetryWindow:
     @staticmethod
     def _record_sleeps(monkeypatch):
         """Record the module's backoff sleeps without sleeping or touching asyncio itself."""
-        import asyncio
 
         from tiny_retriever import tiny_retriever as tr
 
@@ -1029,12 +1027,12 @@ class TestRetryAfterAndIsRetryable:
         assert _retry_after_seconds(headers={"Retry-After": "30"}) == 30.0
 
     def test_retry_after_seconds_http_date(self):
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, timedelta
         from email.utils import format_datetime
 
         from tiny_retriever.tiny_retriever import _retry_after_seconds
 
-        future = datetime.now(timezone.utc) + timedelta(seconds=120)
+        future = datetime.now(UTC) + timedelta(seconds=120)
         header_value = format_datetime(future, usegmt=True)
         result = _retry_after_seconds(headers={"Retry-After": header_value})
         assert result is not None
@@ -1053,7 +1051,6 @@ class TestRetryAfterAndIsRetryable:
         assert _retry_after_seconds(headers={"Retry-After": "not-a-number"}) is None
 
     def test_backoff_sleep_honors_retry_after(self):
-        import asyncio
         from unittest.mock import AsyncMock, patch
 
         from tiny_retriever.tiny_retriever import _backoff_sleep

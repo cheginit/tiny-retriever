@@ -83,8 +83,8 @@ docs: add example notebook for hydrology data
 ## Running Tests
 
 ```console
-pixi r -e test310 test  # test against Python 3.10
-pixi r -e test314 test  # test against Python 3.14
+pixi r -e test312 test  # test against Python 3.12
+pixi r -e test315 test  # test against Python 3.15
 ```
 
 ## Linting
@@ -140,7 +140,7 @@ pixi r -e dev changelog-update # write them to CHANGELOG.md
     ```console
     pixi r lint
     pixi r typecheck
-    pixi r -e test314 test
+    pixi r -e test315 test
     ```
 
 1. Commit using conventional commits and push:

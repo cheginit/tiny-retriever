@@ -2,5 +2,5 @@
 
 - [ ] Closes #xxxx
 - [ ] Passes `pixi r lint` and `pixi r typecheck`.
-- [ ] Tests added and `pixi r -e test310`/`pixi r -e test314` passes.
+- [ ] Tests added and `pixi r -e test312`/`pixi r -e test315` passes.
 - [ ] Changes and the contributor name are documented in `CHANGELOG.md`.

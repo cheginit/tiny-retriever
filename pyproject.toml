@@ -13,7 +13,7 @@ license = { text = "MIT" }
 authors = [
   { name = "Taher Chegini", email = "cheginit@gmail.com" },
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
@@ -21,8 +21,6 @@ classifiers = [
   "Operating System :: OS Independent",
   "Programming Language :: Python",
   "Programming Language :: Python :: 3 :: Only",
-  "Programming Language :: Python :: 3.10",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
@@ -91,40 +89,41 @@ build.targets.wheel.packages = [
 version.source = "vcs"
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py312"
 line-length = 100
 exclude = [ ".pixi", "__pycache__" ]
 lint.select = [ "ALL" ]
 lint.ignore = [
-  "A001",    # shadowing is fine
-  "A002",    # shadowing is fine
-  "A003",    # shadowing is fine
-  "ANN",     # Mypy is better at this
-  "ARG",     # unused arguments are normal when implementing interfaces
-  "C901",    # we're complex software
-  "COM",     # ruff format takes care of our commas
-  "D",       # We prefer our own docstring style.
-  "E501",    # leave line-length enforcement to ruff format
-  "ERA001",  # we need to keep around some notes
-  "FBT",     # we don't hate bool args around here
-  "FIX",     # Yes, we want XXX as a marker.
-  "ISC001",  # conflicts with ruff format
-  "N",       # we need more naming freedom
-  "PD",      # we're not pandas
-  "PLC0415", # sometimes, imports have to live elsewhere
-  "PLR0912", # we're complex software
-  "PLR0913", # yes, many arguments, but most have defaults
-  "PLR0915", # we're complex software
-  "PLR2004", # numbers are sometimes fine
-  "PLW0603", # sometimes we need globals
-  "S307",    # eval FTW
-  "SLF001",  # private members are accessed by friendly functions
-  "TC",      # TYPE_CHECKING blocks break autodocs
-  "TD",      # we don't follow other people's todo style
-  "TRY301",  # I'm sorry, but this makes not sense for us.
-  "UP006",   # replace Dict etc by dict etc later.
-  "UP031",   # format() is slow as molasses; % and f'' FTW.
-  "UP035",   # replace Dict etc by dict etc later.
+  "A001",     # shadowing is fine
+  "A002",     # shadowing is fine
+  "A003",     # shadowing is fine
+  "ANN",      # Mypy is better at this
+  "ARG",      # unused arguments are normal when implementing interfaces
+  "ASYNC109", # timeouts go to aiohttp's ClientTimeout, which asyncio.timeout cannot replace
+  "C901",     # we're complex software
+  "COM",      # ruff format takes care of our commas
+  "D",        # We prefer our own docstring style.
+  "E501",     # leave line-length enforcement to ruff format
+  "ERA001",   # we need to keep around some notes
+  "FBT",      # we don't hate bool args around here
+  "FIX",      # Yes, we want XXX as a marker.
+  "ISC001",   # conflicts with ruff format
+  "N",        # we need more naming freedom
+  "PD",       # we're not pandas
+  "PLC0415",  # sometimes, imports have to live elsewhere
+  "PLR0912",  # we're complex software
+  "PLR0913",  # yes, many arguments, but most have defaults
+  "PLR0915",  # we're complex software
+  "PLR2004",  # numbers are sometimes fine
+  "PLW0603",  # sometimes we need globals
+  "S307",     # eval FTW
+  "SLF001",   # private members are accessed by friendly functions
+  "TC",       # TYPE_CHECKING blocks break autodocs
+  "TD",       # we don't follow other people's todo style
+  "TRY301",   # I'm sorry, but this makes not sense for us.
+  "UP006",    # replace Dict etc by dict etc later.
+  "UP031",    # format() is slow as molasses; % and f'' FTW.
+  "UP035",    # replace Dict etc by dict etc later.
 ]
 lint.per-file-ignores."docs/*.py" = [
   "INP001", # no need for init files in docs
@@ -171,7 +170,7 @@ ignore-words-list = "gage,gages"
 expand_tables = [ "tool.git-cliff", "tool.pixi" ]
 
 [tool.pyright]
-pythonVersion = "3.10"
+pythonVersion = "3.12"
 include = [ "src" ]
 typeCheckingMode = "strict"
 reportMissingSuperCall = false
@@ -211,12 +210,12 @@ report.omit = [
 ]
 
 [tool.pixi.environments]
-dev = { features = [ "dev", "py314" ] }
-test310 = { features = [ "test", "json", "py310" ] }
-test314 = { features = [ "test", "json", "py314" ] }
-typecheck = { features = [ "typecheck", "json", "py314" ] }
-lint = { features = [ "lint", "py314" ], no-default-feature = true }
-docs = { features = [ "docs", "dev", "py314" ] }
+dev = { features = [ "dev", "py315" ] }
+test312 = { features = [ "test", "json", "py312" ] }
+test315 = { features = [ "test", "json", "py315" ] }
+typecheck = { features = [ "typecheck", "json", "py315" ] }
+lint = { features = [ "lint", "py315" ], no-default-feature = true }
+docs = { features = [ "docs", "dev", "py315" ] }
 
 [tool.pixi.feature.dev.dependencies]
 git-cliff = "*"
@@ -243,11 +242,11 @@ lint = "pre-commit run --all-files"
 pcupdate = "pre-commit autoupdate"
 spell = "codespell -w"
 
-[tool.pixi.feature.py310.dependencies]
-python = "~=3.10.0"
+[tool.pixi.feature.py312.dependencies]
+python = "~=3.12.0"
 
-[tool.pixi.feature.py314.dependencies]
-python = "~=3.14.0"
+[tool.pixi.feature.py315.dependencies]
+python = "~=3.15.0"
 
 [tool.pixi.feature.test.tasks]
 test = "pytest"
