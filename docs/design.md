@@ -88,12 +88,14 @@ and the callers are scripts and notebooks.
 
 - **Status:** accepted.
 - **Decision:** Each call allows `limit_per_host` requests per host at once (default 4;
-    0 means no per-host limit) and `MAX_CONCURRENT_CALLS` in all (default 10). Every
-    attempt, including each byte range of a download, takes a slot first, and its
-    timeout starts once it has one.
+    0 means no per-host limit) and `MAX_CONCURRENT_CALLS` in all (default 10). In
+    `fetch()`, `download()`, and `check_downloads()`, every attempt, including each byte
+    range of a download, takes a slot first, and its timeout starts once it has one.
 - **Why:** Rate-limited municipal and government services ban or throttle clients that
     open many connections.
 - **Rejected:** A global limit only, which lets one host take every connection.
+- **Limits:** `fetch_response()` takes no slot. aiohttp's connector caps its connections
+    to the same limits, and its timeout runs while a request waits for one.
 
 ### D-05: A download publishes whole files only
 

@@ -41,14 +41,15 @@ One-line summaries of the decisions any code change can break. The IDs point int
 - `fetch()`, `download()`, and `check_downloads()` retry through `_with_retries`: a 429,
     a 5xx except for a POST, a dropped connection, or a cut-off body, with exponential
     backoff; a timeout is never retried (D-03).
-- Every attempt, each byte range included, takes one of its host's `limit_per_host`
-    slots before its timeout starts (D-04).
+- In `fetch()`, `download()`, and `check_downloads()`, every attempt, each byte range
+    included, takes one of its host's `limit_per_host` slots before its timeout starts
+    (D-04).
 - A download streams into its own `.part` file and replaces the target only when
     complete; a failure leaves the target as it was (D-05).
 - A local file error reaches the caller as the same exception object, never as
     `ServiceError` (D-07).
-- `download(..., parts=N)` never assembles a file from a 200 and a 206, or from two
-    versions (D-09).
+- `download(..., parts=N)` never assembles a file from a 200 and a 206, or from a range
+    whose ETag differs from the first-byte request's (D-09).
 - Python packages come from PyPI, and `pixi.lock` pins no sdist outside
     `scripts/lock_sdists.py`'s `ALLOWED` (D-10).
 
