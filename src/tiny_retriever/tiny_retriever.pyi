@@ -32,6 +32,7 @@ def download(
     ssl: bool | SSLContext = ...,
     raise_status: bool = True,
     retries: int = ...,
+    parts: int = 1,
 ) -> None: ...
 
 def check_downloads(

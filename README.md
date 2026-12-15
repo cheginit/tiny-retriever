@@ -24,7 +24,8 @@ client and file management libraries for Python.
 
 TinyRetriever provides the following features:
 
-- **Concurrent Downloads**: Efficiently download multiple files simultaneously
+- **Concurrent Downloads**: Efficiently download multiple files simultaneously, and a
+    large file as several byte ranges at once
 - **Flexible Response Types**: Get responses as text, JSON, or binary data
 - **Rate Limiting**: Built-in per-host connection limiting to respect server constraints
 - **Streaming Support**: Stream large files efficiently with customizable chunk sizes
@@ -91,6 +92,21 @@ Each attempt streams to its own temporary `<name>.<random>.part` file, which rep
 the target only once complete and keeps an existing target's permissions. A failed
 download leaves an existing file unchanged, and concurrent downloads to one path each
 publish a whole body.
+
+A large file on a server that answers HTTP range requests, such as Amazon S3, downloads
+faster as several byte ranges at once. The ranges stream into the same temporary file,
+each is retried on its own, and they share the host's `limit_per_host` connections.
+Connections to one server can differ in speed several times over, so more ranges than
+connections let the fast ones take more of the file and keep a slow one from holding up
+the end:
+
+```python
+# 16 ranges of at least chunk_size bytes, 8 at a time
+terry.download(url, path, parts=16, limit_per_host=8)
+```
+
+A file whose server ignores the range, gives no file size, or sends the whole file to a
+range request downloads as a single stream instead.
 
 ### Fetching Data
 

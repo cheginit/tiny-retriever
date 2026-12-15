@@ -7,11 +7,13 @@ import atexit
 import contextlib
 import hashlib
 import importlib.util
+import itertools
 import json
 import logging
 import math
 import os
 import random
+import re
 import secrets
 import sys
 from collections import defaultdict
@@ -69,6 +71,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Iterator
     from ssl import SSLContext
 
+    from aiofiles.threadpool.binary import AsyncBufferedIOBase
     from aiohttp import ClientResponse
     from aiohttp.typedefs import StrOrURL
 
@@ -340,6 +343,48 @@ async def _replace(part: Path, filepath: Path) -> None:
     await aiofiles.os.replace(part, filepath)
 
 
+async def _wait_out(task: asyncio.Future[Any]) -> bool:
+    """Wait for ``task`` to finish even when cancelled meanwhile, and say whether it was."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait([task])
+        except asyncio.CancelledError:  # noqa: PERF203
+            cancelled = True
+    return cancelled
+
+
+async def _close_part(file: AsyncBufferedIOBase) -> None:
+    """Close ``file``, finishing the close before a cancellation goes on."""
+    closing = asyncio.ensure_future(file.close())
+    if await _wait_out(closing):
+        raise asyncio.CancelledError
+    closing.result()
+
+
+async def _open_part(part: Path) -> AsyncBufferedIOBase:
+    """Open ``part`` to write in, finishing the open and closing it when cancelled.
+
+    A handle left open would make removing ``part`` fail on Windows.
+    """
+    # No O_CREAT, so an open that outlives its cancellation cannot recreate the file.
+    opening = asyncio.ensure_future(aiofiles.open(part, "r+b"))
+    if await _wait_out(opening):
+        if not opening.cancelled() and opening.exception() is None:
+            await _close_part(opening.result())
+        raise asyncio.CancelledError
+    return opening.result()
+
+
+async def _publish(part: Path, filepath: Path) -> None:
+    """Move a complete ``part`` over ``filepath``."""
+    # The replaced file's permissions carry over, so a private file stays private;
+    # setuid, setgid, and sticky bits do not, since the new file has a new owner.
+    with contextlib.suppress(FileNotFoundError):
+        part.chmod((await aiofiles.os.stat(filepath)).st_mode & 0o777)  # noqa: ASYNC240
+    await _replace(part, filepath)
+
+
 async def _stream_file_once(
     session: ClientSession,
     url: StrOrURL,
@@ -374,8 +419,7 @@ async def _stream_file_once(
         try:
             written = 0
             with _local_file_ops():
-                # No O_CREAT, so an open that outlives its cancellation cannot recreate the file.
-                file = await aiofiles.open(part, "r+b")
+                file = await _open_part(part)
             try:
                 async for chunk in response.content.iter_chunked(chunk_size):
                     with _local_file_ops():
@@ -383,20 +427,85 @@ async def _stream_file_once(
                     written += len(chunk)
             finally:
                 with _local_file_ops():
-                    await file.close()
+                    await _close_part(file)
             if remote_size > 0 and written != remote_size:
                 msg = f"Downloaded file size does not match expected size ({written} != {remote_size})"
                 raise ValueError(msg)
             with _local_file_ops():
-                # The replaced file's permissions carry over, so a private file stays private;
-                # setuid, setgid, and sticky bits do not, since the new file has a new owner.
-                with contextlib.suppress(FileNotFoundError):
-                    part.chmod((await aiofiles.os.stat(filepath)).st_mode & 0o777)
-                await _replace(part, filepath)
+                await _publish(part, filepath)
         finally:
             # Synchronous, so a second cancellation cannot skip it.
             with _local_file_ops():
                 part.unlink(missing_ok=True)
+
+
+class _RangesRefused(Exception):
+    """A server answered a range request with something other than that range."""
+
+
+async def _probe_ranges_once(
+    session: ClientSession,
+    url: StrOrURL,
+    timeout: ClientTimeout,
+) -> tuple[int, str | None] | None:
+    """Single attempt to get the first byte, returning the file size and its ETag.
+
+    ``None`` means the file cannot be downloaded in ranges: the server
+    ignored the range, gave no size, or encoded the body.
+    """
+    async with session.get(url, timeout=timeout, headers={**_IDENTITY, "Range": "bytes=0-0"}) as r:
+        if r.status == 416:  # An empty file has no first byte.
+            return None
+        await _check_status(r)
+        size = re.fullmatch(r"bytes 0-0/([0-9]+)", r.headers.get("Content-Range", ""))
+        if (
+            r.status != 206
+            or size is None
+            or r.headers.get("Content-Encoding", "identity") != "identity"
+        ):
+            return None
+        return int(size[1]), r.headers.get("ETag")
+
+
+async def _stream_range_once(
+    session: ClientSession,
+    url: StrOrURL,
+    write_at: Callable[[int, bytes], Awaitable[None]],
+    byte_range: tuple[int, int],
+    *,
+    size: int,
+    etag: str | None,
+    chunk_size: int,
+    timeout: ClientTimeout,
+) -> None:
+    """Single attempt to write the inclusive ``byte_range`` of a file at its offset."""
+    start, end = byte_range
+    length = end - start + 1
+    headers = {**_IDENTITY, "Range": f"bytes={start}-{end}"}
+    if etag is not None and not etag.startswith("W/"):
+        # A file that changed since the probe then comes back whole. If-Range takes only a strong ETag.
+        headers["If-Range"] = etag
+    async with session.get(url, timeout=timeout, headers=headers) as response:
+        await _check_status(response)
+        if (
+            response.status != 206
+            or response.headers.get("Content-Range") != f"bytes {start}-{end}/{size}"
+            # A server that ignores If-Range, or a weak ETag, still names the version sent.
+            or (etag is not None and response.headers.get("ETag", etag) != etag)
+        ):
+            raise _RangesRefused
+        written = 0
+        async for chunk in response.content.iter_chunked(chunk_size):
+            if written + len(chunk) > length:
+                # Refused before the extra bytes reach the next range.
+                msg = f"Downloaded range is longer than its {length} bytes"
+                raise ValueError(msg)
+            with _local_file_ops():
+                await write_at(start + written, chunk)
+            written += len(chunk)
+    if written != length:
+        msg = f"Downloaded range size does not match expected size ({written} != {length})"
+        raise ValueError(msg)
 
 
 class _ResponseHandler(Protocol):
@@ -533,6 +642,7 @@ async def _with_retries(
     attempt: Callable[[], Awaitable[T]],
     url: StrOrURL,
     slots: defaultdict[str | None, asyncio.Semaphore],
+    *,
     retries: int,
     timeout: float,
     raise_status: bool,
@@ -610,8 +720,8 @@ async def _filesize_session(
                 partial(_get_filesize_once, session, url, client_timeout),
                 url,
                 slots,
-                retries,
-                timeout,
+                retries=retries,
+                timeout=timeout,
                 raise_status=True,
             )
             for url in urls
@@ -619,15 +729,146 @@ async def _filesize_session(
     return [-1 if size is None else size for size in sizes]
 
 
+async def _download_ranges(
+    session: ClientSession,
+    url: StrOrURL,
+    filepath: Path,
+    *,
+    parts: int,
+    chunk_size: int,
+    client_timeout: ClientTimeout,
+    slots: defaultdict[str | None, asyncio.Semaphore],
+    retries: int,
+    timeout: float,
+) -> bool:
+    """Download a file as concurrent byte ranges into one temporary file, then publish it.
+
+    Each range is retried on its own. Returns False, leaving nothing behind,
+    when the server does not serve the file in ranges or the file is too
+    small to split into ranges of at least ``chunk_size`` bytes.
+    """
+    probe = await _with_retries(
+        partial(_probe_ranges_once, session, url, client_timeout),
+        url,
+        slots,
+        retries=retries,
+        timeout=timeout,
+        raise_status=True,
+    )
+    if probe is None:
+        return False
+    size, etag = probe
+    n = min(parts, size // chunk_size)
+    if n < 2:
+        return False
+    if (
+        await aiofiles.ospath.exists(filepath)
+        and (await aiofiles.os.stat(filepath)).st_size == size
+    ):
+        return True
+    part = _new_part(filepath)
+    try:
+        # One handle for all ranges, closed before the part file is checked or removed.
+        file = await _open_part(part)
+        lock = asyncio.Lock()
+
+        async def write_at(offset: int, data: bytes) -> None:
+            async with lock:
+                await file.seek(offset)
+                await file.write(data)
+
+        bounds = [size * i // n for i in range(n + 1)]
+        try:
+            await _gather(
+                _with_retries(
+                    partial(
+                        _stream_range_once,
+                        session,
+                        url,
+                        write_at,
+                        (start, stop - 1),
+                        size=size,
+                        etag=etag,
+                        chunk_size=chunk_size,
+                        timeout=client_timeout,
+                    ),
+                    url,
+                    slots,
+                    retries=retries,
+                    timeout=timeout,
+                    raise_status=True,
+                )
+                for start, stop in itertools.pairwise(bounds)
+            )
+        except _RangesRefused:
+            return False
+        finally:
+            await _close_part(file)
+        written = (await aiofiles.os.stat(part)).st_size
+        if written != size:
+            msg = f"Downloaded file size does not match expected size ({written} != {size})"
+            raise ServiceError(msg, str(url))
+        await _publish(part, filepath)
+    finally:
+        # Synchronous, so a second cancellation cannot skip it.
+        part.unlink(missing_ok=True)
+    return True
+
+
+async def _download_file(
+    session: ClientSession,
+    url: StrOrURL,
+    filepath: Path,
+    *,
+    parts: int,
+    chunk_size: int,
+    client_timeout: ClientTimeout,
+    slots: defaultdict[str | None, asyncio.Semaphore],
+    retries: int,
+    timeout: float,
+    raise_status: bool,
+) -> None:
+    """Download one file, in ``parts`` byte ranges when the server allows, else as one stream."""
+    if parts > 1:
+        try:
+            if await _download_ranges(
+                session,
+                url,
+                filepath,
+                parts=parts,
+                chunk_size=chunk_size,
+                client_timeout=client_timeout,
+                slots=slots,
+                retries=retries,
+                timeout=timeout,
+            ):
+                return
+        except ServiceError as ex:
+            if raise_status:
+                raise
+            _logger.warning("%s", ex)
+            return
+    await _with_retries(
+        partial(_stream_file_once, session, url, filepath, chunk_size, client_timeout),
+        url,
+        slots,
+        retries=retries,
+        timeout=timeout,
+        raise_status=raise_status,
+    )
+
+
 async def _download_session(
     urls: Sequence[StrOrURL],
     files: Sequence[Path],
+    *,
     limit_per_host: int,
     timeout: float,
     ssl: bool | SSLContext,
     chunk_size: int,
     raise_status: bool,
     retries: int,
+    parts: int,
 ) -> None:
     """Download files concurrently."""
     # No overall limit, so a large file that keeps arriving takes as long as it needs.
@@ -635,17 +876,19 @@ async def _download_session(
     slots = _host_slots(limit_per_host)
     async with _client_session(limit_per_host, ssl) as session:
         await _gather(
-            (
-                _with_retries(
-                    partial(_stream_file_once, session, url, filepath, chunk_size, client_timeout),
-                    url,
-                    slots,
-                    retries,
-                    timeout,
-                    raise_status,
-                )
-                for url, filepath in zip(urls, files, strict=True)
+            _download_file(
+                session,
+                url,
+                filepath,
+                parts=parts,
+                chunk_size=chunk_size,
+                client_timeout=client_timeout,
+                slots=slots,
+                retries=retries,
+                timeout=timeout,
+                raise_status=raise_status,
             )
+            for url, filepath in zip(urls, files, strict=True)
         )
 
 
@@ -659,6 +902,7 @@ def download(
     ssl: bool | SSLContext = True,
     raise_status: bool = True,
     retries: int = MAX_RETRIES,
+    parts: int = 1,
 ) -> None:
     """Download multiple files concurrently by streaming their content to disk.
 
@@ -666,7 +910,9 @@ def download(
     next to the target, which replaces the target only once complete and
     keeps an existing target's permissions. A failed download leaves an
     existing file unchanged, and concurrent downloads to one path each
-    publish a whole body, the last one to finish winning.
+    publish a whole body, the last one to finish winning. With ``parts``
+    above 1, the byte ranges of a file stream into one temporary file,
+    which replaces the target once every range has arrived whole.
 
     Parameters
     ----------
@@ -692,6 +938,15 @@ def download(
         Number of attempts per request for transient errors, by default
         ``MAX_RETRIES`` (3, or the ``MAX_RETRIES`` environment variable).
         A timeout is not retried, since the attempt already waited ``timeout``.
+    parts : int, optional
+        Number of byte ranges to download each file in at once, by default 1.
+        Above 1, a request for the first byte checks that the server answers
+        range requests and gives the file size. A file is split into ranges
+        of at least ``chunk_size`` bytes, each retried on its own. A file the
+        server will not send in ranges, or one smaller than two chunks, is
+        downloaded as a single stream. The ranges share the host's
+        ``limit_per_host`` connections, and more ranges than connections let
+        the fast connections take more of the file.
 
     Raises
     ------
@@ -699,13 +954,16 @@ def download(
         If urls and file_paths are not lists of the same size.
         If any of file_paths is an existing directory.
     InputValueError
-        If ``retries`` is less than 1.
+        If ``retries`` or ``parts`` is less than 1.
     ServiceError
         If the request fails or response cannot be processed.
     OSError
         If a file cannot be written, such as on a full disk.
     """
     _check_retries(retries)
+    if parts < 1:
+        msg = f"parts ({parts})"
+        raise InputValueError(msg, ["an integer >= 1"])
     file_paths = [file_paths] if isinstance(file_paths, (str, Path)) else list(file_paths)
     file_paths = [Path(filepath) for filepath in file_paths]
     urls = [urls] if isinstance(urls, (str, URL)) else list(urls)
@@ -721,7 +979,15 @@ def download(
 
     _run_in_event_loop(
         _download_session(
-            urls, file_paths, limit_per_host, timeout, ssl, chunk_size, raise_status, retries
+            urls,
+            file_paths,
+            limit_per_host=limit_per_host,
+            timeout=timeout,
+            ssl=ssl,
+            chunk_size=chunk_size,
+            raise_status=raise_status,
+            retries=retries,
+            parts=parts,
         )
     )
 
@@ -882,6 +1148,7 @@ async def _batch_request(
     urls: list[StrOrURL],
     method: RequestMethod,
     response_handler: _ResponseHandler,
+    *,
     limit_per_host: int,
     timeout: float,
     ssl: bool | SSLContext,
@@ -896,6 +1163,7 @@ async def _batch_request(
     urls: list[StrOrURL],
     method: RequestMethod,
     response_handler: _ResponseHandler,
+    *,
     limit_per_host: int,
     timeout: float,
     ssl: bool | SSLContext,
@@ -909,6 +1177,7 @@ async def _batch_request(
     urls: list[StrOrURL],
     method: RequestMethod,
     response_handler: _ResponseHandler,
+    *,
     limit_per_host: int,
     timeout: float,
     ssl: bool | SSLContext,
@@ -935,10 +1204,10 @@ async def _batch_request(
                     ),
                     url,
                     slots,
-                    retries,
-                    timeout,
-                    raise_status,
-                    method,
+                    retries=retries,
+                    timeout=timeout,
+                    raise_status=raise_status,
+                    method=method,
                 )
                 for url, kwargs in zip(urls, kwargs_list, strict=True)
             )
@@ -1139,6 +1408,7 @@ async def _fetch_response(
     method: RequestMethod,
     url: StrOrURL,
     response_handler: _ResponseHandler,
+    *,
     timeout: float,
     retries: int,
     **kwargs: Any,
@@ -1171,6 +1441,7 @@ async def _batch_response(
     urls: list[StrOrURL],
     method: RequestMethod,
     response_handler: _ResponseHandler,
+    *,
     limit_per_host: int,
     timeout: float,
     ssl: bool | SSLContext,
@@ -1191,7 +1462,9 @@ async def _batch_response(
         if request_kwargs is None:
             tasks = [
                 asyncio.create_task(
-                    _fetch_response(session, method, url, response_handler, timeout, retries)
+                    _fetch_response(
+                        session, method, url, response_handler, timeout=timeout, retries=retries
+                    )
                 )
                 for url in urls
             ]
@@ -1203,8 +1476,8 @@ async def _batch_response(
                         method,
                         url,
                         response_handler,
-                        timeout,
-                        retries,
+                        timeout=timeout,
+                        retries=retries,
                         **kwargs,
                     )
                 )
