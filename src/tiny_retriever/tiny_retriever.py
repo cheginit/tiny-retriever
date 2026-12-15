@@ -1420,11 +1420,15 @@ async def _fetch_response(
     url: StrOrURL,
     response_handler: _ResponseHandler,
     *,
+    slots: defaultdict[str | None, asyncio.Semaphore],
     timeout: float,
     retries: int,
     **kwargs: Any,
 ) -> Response:
     """Make a request with retries; return the final ``Response`` regardless of status.
+
+    Each attempt waits for a free slot of its host first, so its timeout does not
+    include the wait.
 
     Retries on retryable HTTP statuses (429, and 5xx except for POST) — honoring the server's
     ``Retry-After`` header — and on retryable network exceptions. Network
@@ -1432,9 +1436,10 @@ async def _fetch_response(
     """
     for attempt in range(retries):
         try:
-            resp = await _fetch_response_once(
-                session, method, url, response_handler, timeout, **kwargs
-            )
+            async with slots[URL(url).host]:
+                resp = await _fetch_response_once(
+                    session, method, url, response_handler, timeout, **kwargs
+                )
         except _HANDLED_EXCEPTIONS as ex:
             if attempt < retries - 1 and _is_retryable(ex, method):
                 await _backoff_sleep(attempt, exc=ex)
@@ -1460,41 +1465,23 @@ async def _batch_response(
     retries: int = MAX_RETRIES,
 ) -> list[Response]:
     """Execute multiple requests concurrently, returning ``Response`` objects."""
-    connector = TCPConnector(limit_per_host=limit_per_host, limit=MAX_CONCURRENT_CALLS, ssl=ssl)
-    async with ClientSession(
-        connector=connector,
-        loop=_get_loop_handler().loop,
-        json_serialize=_json_serialize,
-        trust_env=True,
-        # NOTE: deliberately no raise_for_status — fetch_response surfaces
-        # all statuses to the caller.
-        fallback_charset_resolver=lambda r, _: r.charset or "latin1",
-    ) as session:
-        if request_kwargs is None:
-            tasks = [
-                asyncio.create_task(
-                    _fetch_response(
-                        session, method, url, response_handler, timeout=timeout, retries=retries
-                    )
-                )
-                for url in urls
-            ]
-        else:
-            tasks = [
-                asyncio.create_task(
-                    _fetch_response(
-                        session,
-                        method,
-                        url,
-                        response_handler,
-                        timeout=timeout,
-                        retries=retries,
-                        **kwargs,
-                    )
-                )
-                for url, kwargs in zip(urls, request_kwargs, strict=False)
-            ]
-        return await asyncio.gather(*tasks)
+    no_kwargs: dict[str, Any] = {}
+    kwargs_list = [no_kwargs] * len(urls) if request_kwargs is None else request_kwargs
+    slots = _host_slots(limit_per_host)
+    async with _client_session(limit_per_host, ssl) as session:
+        return await _gather(
+            _fetch_response(
+                session,
+                method,
+                url,
+                response_handler,
+                slots=slots,
+                timeout=timeout,
+                retries=retries,
+                **kwargs,
+            )
+            for url, kwargs in zip(urls, kwargs_list, strict=True)
+        )
 
 
 def fetch_response(
@@ -1534,7 +1521,8 @@ def fetch_response(
     limit_per_host : int, optional
         Maximum concurrent connections per host, by default 4.
     timeout : float, optional
-        Per-request timeout in seconds, by default 120.
+        Request timeout in seconds, counted once the request gets one of its
+        host's ``limit_per_host`` slots, by default 2 minutes.
     ssl : bool or ssl.SSLContext, optional
         SSL configuration, by default ``True``.
     retries : int, optional
