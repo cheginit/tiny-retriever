@@ -23,6 +23,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         environment: [test312, test315]
+        # macOS arm64 runners are scarce, so macOS runs one environment.
+        exclude:
+        - environment: test312
+          os: macos-latest
 
     steps:
     - uses: actions/checkout@v6
