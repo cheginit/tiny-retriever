@@ -222,6 +222,10 @@ docs = { features = [ "docs", "dev", "py314" ] }
 git-cliff = "*"
 libgdal-core = "*"
 
+# The newest macOS wheels of rasterio and pyproj target macOS 14 or 15.
+[tool.pixi.feature.dev.system-requirements]
+macos = "15.0"
+
 [tool.pixi.feature.dev.tasks]
 # Preview unreleased changes without writing to CHANGELOG.md
 changelog = "git cliff -c pyproject.toml --unreleased"
