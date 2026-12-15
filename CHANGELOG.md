@@ -1,10 +1,13 @@
-# Changelog
+# What's New
 
-All notable changes to this project will be documented in this file. The format is based
-on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
+The changes in each release, by kind. towncrier builds each release's section from the
+news fragments that pull requests add to `changes/`. Releases up to 0.4.0 list their
+changes by Keep a Changelog headings. This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.0] - 2026-12-01
+<!-- towncrier release notes start -->
+
+## v0.4.0 (2026-12-01)
 
 ### Added
 
@@ -67,32 +70,32 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project ad
 - Give a bare host and its root path one file name
 - Retry a download's final replace while Windows holds the target
 
-## [0.3.0] - 2026-03-30
+## v0.3.0 (2026-03-30)
 
 ### Added
 
 - Add retry with exponential backoff for transient errors
 
-## [0.2.1] - 2026-02-09
+## v0.2.1 (2026-02-09)
 
 ### Added
 
 - Add a new function to check for corrupted download files.
 
-## [0.2.0] - 2026-01-30
+## v0.2.0 (2026-01-30)
 
 ### Added
 
 - Rewrite all tests using aioresponses.
 - Add support for toggling ssl verification.
 
-## [0.1.3] - 2025-02-20
+## v0.1.3 (2025-02-20)
 
 ### Added
 
 - Change the timeout from session to request level.
 
-## [0.1.2] - 2025-02-18
+## v0.1.2 (2025-02-18)
 
 ### Fixed
 
@@ -100,13 +103,13 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project ad
 - More robust handling of thread starting/stopping to avoid issues with other threadsafe
     libraries.
 
-## [0.1.1] - 2025-02-12
+## v0.1.1 (2025-02-12)
 
 ### Added
 
 - Check if the input query parameters that are apssed to aiohttp are valid
 
-## [0.1.0] - 2025-02-12
+## v0.1.0 (2025-02-12)
 
 ### Added
 
@@ -120,11 +123,3 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project ad
 
 - @ made their first contribution
 - @cheginit made their first contribution
-
-[0.1.1]: https://github.com/cheginit/tiny-retriever/compare/v0.1.0...v0.1.1
-[0.1.2]: https://github.com/cheginit/tiny-retriever/compare/v0.1.1...v0.1.2
-[0.1.3]: https://github.com/cheginit/tiny-retriever/compare/v0.1.2...v0.1.3
-[0.2.0]: https://github.com/cheginit/tiny-retriever/compare/v0.1.3...v0.2.0
-[0.2.1]: https://github.com/cheginit/tiny-retriever/compare/v0.2.0...v0.2.1
-[0.3.0]: https://github.com/cheginit/tiny-retriever/compare/v0.2.1...v0.3.0
-[0.4.0]: https://github.com/cheginit/tiny-retriever/compare/v0.3.0...v0.4.0
