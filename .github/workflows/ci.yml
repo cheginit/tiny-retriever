@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.environment }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [test312, test315]
+        # One runner per pixi platform: linux-64, osx-arm64, win-64.
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS arm64 runners are scarce, so macOS runs one environment.
+        exclude:
+        - environment: test312
+          os: macos-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        fetch-depth: 0  # hatch-vcs reads tags for the version
+    - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+      with:
+        pixi-version: v0.86.0  # Dependabot does not bump this
+        environments: ${{ matrix.environment }}
+    - run: pixi run -e ${{ matrix.environment }} test
+    - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+      with:
+        token: ${{ secrets.CODECOV_TOKEN }}
+        slug: ${{ github.event.repository.owner.login }}/${{ github.event.repository.name }}
+
+  # The install is the check: a dev package locked as an sdist must build here.
+  dev-install:
+    name: Install dev (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        fetch-depth: 0  # hatch-vcs reads tags for the version
+    - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+      with:
+        pixi-version: v0.86.0  # Dependabot does not bump this
+        environments: dev
+
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        fetch-depth: 0
+    - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+      with:
+        pixi-version: v0.86.0  # Dependabot does not bump this
+        environments: typecheck
+    - run: pixi run typecheck
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+    - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+      with:
+        pixi-version: v0.86.0  # Dependabot does not bump this
+        environments: lint
+    - run: pixi run lint
+    # Needs network: resolves the runtime dependencies from PyPI and checks their advisories.
+    - run: pixi run audit

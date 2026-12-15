@@ -1,0 +1,38 @@
+name: Changelog
+
+on:
+  pull_request:
+    # labeled and unlabeled rerun the check when "no changelog" is added or removed.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fragment:
+    name: News fragment
+    # A PR that changes nothing users see carries the "no changelog" label.
+    if: >-
+      !contains(github.event.pull_request.labels.*.name, 'no changelog')
+      && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        fetch-depth: 0  # towncrier compares with the base branch
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      with:
+        enable-cache: false
+    # Passes when the PR adds a fragment to changes/ or edits CHANGELOG.md (a release PR).
+    - run: uvx towncrier@26.9.0 check --compare-with "origin/${GITHUB_BASE_REF}"
+    # Renders the fragments and a sample one through changes/template.jinja, so a broken
+    # fragment or template fails here.
+    - run: |
+        printf 'Sample entry.\n' > changes/+ci-sample.internal.md
+        uvx towncrier@26.9.0 build --draft --version Unreleased | tee notes.md
+        grep -qxF -- '- Sample entry.' notes.md

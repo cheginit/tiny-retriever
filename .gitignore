@@ -26,8 +26,6 @@ wheels/
 *.egg
 
 # PyInstaller
-#  Usually these files are written by a python script from a template
-#  before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
 
@@ -46,6 +44,7 @@ coverage.xml
 *.cover
 .hypothesis/
 .pytest_cache/
+.pytest_tmp/
 
 # Translations
 *.mo
@@ -69,6 +68,9 @@ docs/_build/
 target/
 
 # Jupyter Notebook
+# Note: docs/examples/*.ipynb ARE tracked - they are generated from the
+# paired .py (percent format) files via `pixi r nb-sync` and executed via
+# `pixi r nb-execute`. Strip outputs before committing with `pixi r nb-clear`.
 .ipynb_checkpoints
 
 # pyenv
@@ -95,8 +97,11 @@ ENV/
 # Rope project settings
 .ropeproject
 
-# mkdocs documentation
+# Zensical site and the pages `pixi r docs` generates from the notebooks
 /site
+/docs/examples/*.md
+!/docs/examples/index.md
+/docs/examples/*_files/
 
 # mypy
 .mypy_cache/
@@ -109,13 +114,26 @@ ENV/
 cache
 .pixi
 .DS_Store
-.copilot-instructions.md
 junit.xml
 .coverage
-pixi.lock
 *.egg-info
-.copilot-instructions.md
 data
-WBT
+!/tests/data/
 .nox
-.markdownlint.json
+junit.xml
+
+# AI agents. AGENTS.md and .agents/skills/ are the shared files; .claude/skills links to
+# the latter. The negations override a global ignore of these directories.
+!/.agents/
+/.agents/*
+!/.agents/skills
+!/.claude/
+/.claude/*
+!/.claude/skills
+# Claude Code skips AGENTS.md when a CLAUDE.md exists, so keep personal ones out.
+CLAUDE.md
+CLAUDE.local.md
+
+
+# Whitebox tools the example notebook downloads
+WBT

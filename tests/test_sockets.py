@@ -183,10 +183,11 @@ def _ranged(body=_BODY, etag='"v1"', *, if_range=True):
         rng = request.http_range
         if rng.start is not None and rng.start >= len(body):
             return web.Response(status=416, headers={"Content-Range": f"bytes */{len(body)}"})
+        tag = {"ETag": etag} if etag else {}
         if rng.start is None or (if_range and request.headers.get("If-Range", etag) != etag):
-            return web.Response(body=body, headers={"ETag": etag})
+            return web.Response(body=body, headers=tag)
         stop = min(rng.stop or len(body), len(body))
-        headers = {"ETag": etag, "Content-Range": f"bytes {rng.start}-{stop - 1}/{len(body)}"}
+        headers = {**tag, "Content-Range": f"bytes {rng.start}-{stop - 1}/{len(body)}"}
         return web.Response(status=206, body=body[rng.start : stop], headers=headers)
 
     return handler
@@ -653,8 +654,13 @@ class TestRanges:
 
     @pytest.mark.parametrize(
         ("etags", "if_range"),
-        [(('"v1"', '"v2"'), True), (('"v1"', '"v2"'), False), (('W/"v1"', 'W/"v2"'), True)],
-        ids=["If-Range", "ETag", "weak ETag"],
+        [
+            (('"v1"', '"v2"'), True),
+            (('"v1"', '"v2"'), False),
+            (('W/"v1"', 'W/"v2"'), True),
+            (('W/"v1"', None), True),
+        ],
+        ids=["If-Range", "ETag", "weak ETag", "ETag dropped"],
     )
     def test_a_file_that_changes_mid_download_is_fetched_whole_again(
         self, server, tmp_path, etags, if_range

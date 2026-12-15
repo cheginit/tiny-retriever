@@ -2,65 +2,43 @@ name: Docs
 
 on:
   push:
-    branches:
-    - main
-    tags:
-    - v*
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
+# Never cancel a Pages deployment mid-flight; superseded PR builds can go.
 concurrency:
-  group: docs-deploy
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  docs:
-    name: Deploy Documentation
+  build:
     runs-on: ubuntu-latest
-
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+    - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
       with:
-        fetch-depth: 0
-
-    - uses: prefix-dev/setup-pixi@v0.9.4
-      with:
-        pixi-version: v0.66.0
+        pixi-version: v0.86.0  # Dependabot does not bump this
         environments: docs
-        activate-environment: docs
+    # --strict fails the build on warnings such as broken links.
+    - run: pixi run docs
+    - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9  # v5.0.0
+      with:
+        path: site
 
-    - name: Configure Git
-      run: |-
-        git config user.name "github-actions[bot]"
-        git config user.email "github-actions[bot]@users.noreply.github.com"
-
-    - name: Fetch gh-pages branch
-      run: git fetch origin gh-pages:gh-pages || true
-
-    - name: Deploy latest docs (main branch)
-      if: github.ref == 'refs/heads/main'
-      run: |-
-        pixi r docs-deploy
-        mike set-default --push latest
-
-    - name: Deploy release docs (tagged version)
-      if: startsWith(github.ref, 'refs/tags/v')
-      run: |-
-        VERSION=$(git describe --tags --abbrev=0)
-        # Find the previous stable version before deploying
-        PREV=$(mike list --json 2>/dev/null | python3 -c "
-        import json, sys
-        versions = json.load(sys.stdin)
-        prev = [v['version'] for v in versions if 'stable' in v.get('aliases', [])]
-        print(prev[0] if prev else '')
-        " || true)
-        # Deploy new version with stable alias
-        pixi r docs-release
-        mike retitle --push "$VERSION" "$VERSION (stable)"
-        # Remove (stable) label from previous version
-        if [ -n "$PREV" ] && [ "$PREV" != "$VERSION" ]; then
-          mike retitle --push "$PREV" "$PREV"
-        fi
-        mike set-default --push latest
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+    - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346  # v5.0.1
+      id: deployment

@@ -1,0 +1,22 @@
+{#- Renders one release: the summary fragments as paragraphs, then each kind as a list. -#}
+{%- set newline = "\n" -%}
+{%- for section, _ in sections.items() %}
+{%- for category, val in definitions.items() if category in sections[section] %}
+{%- if category == "summary" %}
+{%- for text, values in sections[section][category].items() %}
+{{- text ~ newline ~ newline }}
+{%- endfor %}
+{%- else %}
+{{- "### " ~ definitions[category]["name"] ~ newline ~ newline }}
+{%- for text, values in sections[section][category].items() %}
+{%- set links = " (" ~ values | join(", ") ~ ")" if values else "" %}
+{%- if text.endswith(".") %}
+{{- "- " ~ text[:-1] ~ links ~ "." ~ newline }}
+{%- else %}
+{{- "- " ~ text ~ links ~ newline }}
+{%- endif %}
+{%- endfor %}
+{{- newline }}
+{%- endif %}
+{%- endfor %}
+{%- endfor %}

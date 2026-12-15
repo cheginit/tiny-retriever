@@ -7,9 +7,7 @@ repos:
   - id: mixed-line-ending
     args: [--fix=lf]
   - id: check-ast
-    exclude: ^docs/examples/notebooks/.*\.py$
   - id: check-builtin-literals
-    exclude: ^docs/examples/notebooks/.*\.py$
   - id: check-case-conflict
   - id: check-docstring-first
   - id: check-shebang-scripts-are-executable
@@ -18,15 +16,14 @@ repos:
   - id: check-toml
   - id: check-xml
   - id: check-yaml
-    exclude: mkdocs.yml
   - id: debug-statements
-    exclude: ^docs/examples/notebooks/.*\.py$
   - id: destroyed-symlinks
   - id: detect-private-key
   - id: end-of-file-fixer
     exclude: ^LICENSE|\.(html|csv|txt|svg|py)$
   - id: pretty-format-json
     args: [--autofix, --no-ensure-ascii, --no-sort-keys]
+    # Jupyter rewrites notebooks with 1-space indent on every save.
     exclude: \.ipynb$
   - id: trailing-whitespace
     args: [--markdown-linebreak-ext=md]
@@ -37,14 +34,6 @@ repos:
   hooks:
   - id: ssort
     name: Sort top level statements with ssort
-    exclude: ^docs/examples/notebooks/.*\.py$
-
-- repo: https://github.com/mwouts/jupytext
-  rev: v1.19.7
-  hooks:
-  - id: jupytext
-    entry: jupytext --sync
-    files: ^docs/examples/notebooks/
 
 - repo: https://github.com/astral-sh/ruff-pre-commit
   rev: v0.17.7
@@ -57,12 +46,12 @@ repos:
     name: Formatting with Ruff
     types_or: [python, jupyter]
 
-- repo: https://github.com/PyCQA/doc8
-  rev: v2.0.0
+- repo: https://github.com/jendrikseipp/vulture
+  rev: v2.16
   hooks:
-  - id: doc8
-    name: Check documentation formats with doc8
-    args: [--max-line-length, '100']
+  - id: vulture
+    name: Detect dead code with vulture
+    pass_filenames: false
 
 - repo: https://github.com/codespell-project/codespell
   rev: v2.4.3
@@ -89,7 +78,7 @@ repos:
   hooks:
   - id: actionlint
     files: .github/workflows/
-    args: [-ignore, SC1090, -ignore, SC2046, -ignore, SC2086, -ignore, SC2129, -ignore, SC2155, -ignore, property "date"]
+    args: [-ignore, SC1090, -ignore, SC2046, -ignore, SC2086, -ignore, SC2129, -ignore, SC2155]
 
 - repo: https://github.com/executablebooks/mdformat
   rev: 1.0.0
@@ -101,6 +90,5 @@ repos:
     - ruff
     - mdformat-config
     - mdformat-toc
-    # - mdformat-admon
-    args: [--wrap, '88']
-    exclude: ^docs/reference/
+    # mdformat-mkdocs brings mdformat-front-matters; unwrapped keeps SKILL.md descriptions on one line.
+    args: [--wrap, '88', --wrap-front-matter, '0']
