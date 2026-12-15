@@ -472,6 +472,7 @@ async def _stream_range_once(
     url: StrOrURL,
     write_at: Callable[[int, bytes], Awaitable[None]],
     byte_range: tuple[int, int],
+    *,
     size: int,
     etag: str | None,
     chunk_size: int,
@@ -641,6 +642,7 @@ async def _with_retries(
     attempt: Callable[[], Awaitable[T]],
     url: StrOrURL,
     slots: defaultdict[str | None, asyncio.Semaphore],
+    *,
     retries: int,
     timeout: float,
     raise_status: bool,
@@ -718,8 +720,8 @@ async def _filesize_session(
                 partial(_get_filesize_once, session, url, client_timeout),
                 url,
                 slots,
-                retries,
-                timeout,
+                retries=retries,
+                timeout=timeout,
                 raise_status=True,
             )
             for url in urls
@@ -731,6 +733,7 @@ async def _download_ranges(
     session: ClientSession,
     url: StrOrURL,
     filepath: Path,
+    *,
     parts: int,
     chunk_size: int,
     client_timeout: ClientTimeout,
@@ -748,8 +751,8 @@ async def _download_ranges(
         partial(_probe_ranges_once, session, url, client_timeout),
         url,
         slots,
-        retries,
-        timeout,
+        retries=retries,
+        timeout=timeout,
         raise_status=True,
     )
     if probe is None:
@@ -784,15 +787,15 @@ async def _download_ranges(
                         url,
                         write_at,
                         (start, stop - 1),
-                        size,
-                        etag,
-                        chunk_size,
-                        client_timeout,
+                        size=size,
+                        etag=etag,
+                        chunk_size=chunk_size,
+                        timeout=client_timeout,
                     ),
                     url,
                     slots,
-                    retries,
-                    timeout,
+                    retries=retries,
+                    timeout=timeout,
                     raise_status=True,
                 )
                 for start, stop in itertools.pairwise(bounds)
@@ -816,6 +819,7 @@ async def _download_file(
     session: ClientSession,
     url: StrOrURL,
     filepath: Path,
+    *,
     parts: int,
     chunk_size: int,
     client_timeout: ClientTimeout,
@@ -828,7 +832,15 @@ async def _download_file(
     if parts > 1:
         try:
             if await _download_ranges(
-                session, url, filepath, parts, chunk_size, client_timeout, slots, retries, timeout
+                session,
+                url,
+                filepath,
+                parts=parts,
+                chunk_size=chunk_size,
+                client_timeout=client_timeout,
+                slots=slots,
+                retries=retries,
+                timeout=timeout,
             ):
                 return
         except ServiceError as ex:
@@ -840,15 +852,16 @@ async def _download_file(
         partial(_stream_file_once, session, url, filepath, chunk_size, client_timeout),
         url,
         slots,
-        retries,
-        timeout,
-        raise_status,
+        retries=retries,
+        timeout=timeout,
+        raise_status=raise_status,
     )
 
 
 async def _download_session(
     urls: Sequence[StrOrURL],
     files: Sequence[Path],
+    *,
     limit_per_host: int,
     timeout: float,
     ssl: bool | SSLContext,
@@ -867,13 +880,13 @@ async def _download_session(
                 session,
                 url,
                 filepath,
-                parts,
-                chunk_size,
-                client_timeout,
-                slots,
-                retries,
-                timeout,
-                raise_status,
+                parts=parts,
+                chunk_size=chunk_size,
+                client_timeout=client_timeout,
+                slots=slots,
+                retries=retries,
+                timeout=timeout,
+                raise_status=raise_status,
             )
             for url, filepath in zip(urls, files, strict=True)
         )
@@ -966,7 +979,15 @@ def download(
 
     _run_in_event_loop(
         _download_session(
-            urls, file_paths, limit_per_host, timeout, ssl, chunk_size, raise_status, retries, parts
+            urls,
+            file_paths,
+            limit_per_host=limit_per_host,
+            timeout=timeout,
+            ssl=ssl,
+            chunk_size=chunk_size,
+            raise_status=raise_status,
+            retries=retries,
+            parts=parts,
         )
     )
 
@@ -1127,6 +1148,7 @@ async def _batch_request(
     urls: list[StrOrURL],
     method: RequestMethod,
     response_handler: _ResponseHandler,
+    *,
     limit_per_host: int,
     timeout: float,
     ssl: bool | SSLContext,
@@ -1141,6 +1163,7 @@ async def _batch_request(
     urls: list[StrOrURL],
     method: RequestMethod,
     response_handler: _ResponseHandler,
+    *,
     limit_per_host: int,
     timeout: float,
     ssl: bool | SSLContext,
@@ -1154,6 +1177,7 @@ async def _batch_request(
     urls: list[StrOrURL],
     method: RequestMethod,
     response_handler: _ResponseHandler,
+    *,
     limit_per_host: int,
     timeout: float,
     ssl: bool | SSLContext,
@@ -1180,10 +1204,10 @@ async def _batch_request(
                     ),
                     url,
                     slots,
-                    retries,
-                    timeout,
-                    raise_status,
-                    method,
+                    retries=retries,
+                    timeout=timeout,
+                    raise_status=raise_status,
+                    method=method,
                 )
                 for url, kwargs in zip(urls, kwargs_list, strict=True)
             )
@@ -1384,6 +1408,7 @@ async def _fetch_response(
     method: RequestMethod,
     url: StrOrURL,
     response_handler: _ResponseHandler,
+    *,
     timeout: float,
     retries: int,
     **kwargs: Any,
@@ -1416,6 +1441,7 @@ async def _batch_response(
     urls: list[StrOrURL],
     method: RequestMethod,
     response_handler: _ResponseHandler,
+    *,
     limit_per_host: int,
     timeout: float,
     ssl: bool | SSLContext,
@@ -1436,7 +1462,9 @@ async def _batch_response(
         if request_kwargs is None:
             tasks = [
                 asyncio.create_task(
-                    _fetch_response(session, method, url, response_handler, timeout, retries)
+                    _fetch_response(
+                        session, method, url, response_handler, timeout=timeout, retries=retries
+                    )
                 )
                 for url in urls
             ]
@@ -1448,8 +1476,8 @@ async def _batch_response(
                         method,
                         url,
                         response_handler,
-                        timeout,
-                        retries,
+                        timeout=timeout,
+                        retries=retries,
                         **kwargs,
                     )
                 )

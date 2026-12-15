@@ -493,7 +493,11 @@ class TestPermanentErrors:
 
         url = "https://127.0.0.1/f"
         with pytest.raises(ServiceError) as err:
-            asyncio.run(_with_retries(mismatch, url, _host_slots(4), 3, 1, raise_status=True))
+            asyncio.run(
+                _with_retries(
+                    mismatch, url, _host_slots(4), retries=3, timeout=1, raise_status=True
+                )
+            )
         assert "try again later" not in str(err.value)
         assert (calls, backoffs) == ([1], [])
 
