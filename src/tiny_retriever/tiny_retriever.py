@@ -707,7 +707,7 @@ def _client_session(limit_per_host: int, ssl: bool | SSLContext) -> ClientSessio
     # aiohttp resends a GET whose connection drops before any response, doubling the
     # attempts counted here. aiohttp's own test client turns it off with this private switch.
     if hasattr(session, "_retry_connection"):
-        session._retry_connection = False  # pyright: ignore[reportPrivateUsage]
+        session._retry_connection = False  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
     return session
 
 
@@ -1345,7 +1345,7 @@ def fetch(
 
     if kwargs_list is not None:
         # fetch sets the method, URL, and timeout of each request itself.
-        params = signature(ClientSession._request).parameters  # pyright: ignore[reportPrivateUsage]
+        params = signature(ClientSession._request).parameters  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         valid_kwds = [p for p in params if p not in ("self", "method", "str_or_url", "timeout")]
         not_found = [p for kwds in kwargs_list for p in kwds if p not in valid_kwds]
         if not_found:
@@ -1573,7 +1573,7 @@ def fetch_response(
     url_list, kwargs_list = _check_url_kwargs(urls, request_kwargs)
 
     if kwargs_list is not None:
-        valid_kwds = signature(ClientSession._request)  # pyright: ignore[reportPrivateUsage]
+        valid_kwds = signature(ClientSession._request)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         not_found = [p for kwds in kwargs_list for p in kwds if p not in valid_kwds.parameters]
         if not_found:
             invalids = f"request_kwds ({', '.join(not_found)})"

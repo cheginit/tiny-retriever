@@ -38,92 +38,118 @@ dependencies = [
   "multidict>=6.0.5",
   "yarl>=1.9.3",
 ]
-optional-dependencies.dev = [
-  "aioresponses",
-  "geopandas>=1",
-  "ipykernel",
-  "ipywidgets",
-  "mapclassify",
-  "matplotlib",
-  "msgspec>=0.20,<1",
-  "numpy>=2",
-  "pytest",
-  "pytest-aiohttp",
-  "pytest-asyncio",
-  "rioxarray",
-  "shapely>=2",
-]
-optional-dependencies.docs = [
-  "jupytext",
-  "mike>=2",
-  "mkdocs>=1.6",
-  "mkdocs-jupyter>=0.25,<0.26",
-  "mkdocs-materialx",
-  "mkdocstrings[python]>=0.27",
-  "ruff",
-]
 optional-dependencies.json = [
   "msgspec>=0.20,<1",
 ]
-optional-dependencies.lint = [
-  "codespell",
-  "pre-commit",
-]
-optional-dependencies.test = [
-  "aioresponses",
-  "coverage[toml]",
-  "pytest-cov",
-  "pytest-sugar",
-]
-optional-dependencies.typecheck = [
-  "pyright",
-]
-urls.Changelog = "https://cheginit.github.io/tiny-retriever/CHANGELOG"
+urls.Changelog = "https://github.com/cheginit/tiny-retriever/blob/main/CHANGELOG.md"
 urls.CI = "https://github.com/cheginit/tiny-retriever/actions"
+urls.Documentation = "https://cheginit.github.io/tiny-retriever"
 urls.Homepage = "https://cheginit.github.io/tiny-retriever"
 urls.Issues = "https://github.com/cheginit/tiny-retriever/issues"
+
+[dependency-groups]
+dev = [
+  "geopandas>=1",
+  "ipykernel",
+  "ipywidgets",
+  "jupytext",
+  "mapclassify",
+  "matplotlib",
+  "nbconvert",
+  "rioxarray",
+  "towncrier",
+  { include-group = "test" },
+  { include-group = "typecheck" },
+]
+test = [
+  "aioresponses",
+  "coverage[toml]",
+  # The optional faster JSON encoder; tests/test_retriever.py runs both encoders.
+  "msgspec>=0.20,<1",
+  "pytest",
+  "pytest-cov",
+  "pytest-sugar",
+  "pytest-xdist",
+]
+docs = [
+  "mkdocstrings-python",
+  "nbconvert",
+  "zensical",
+]
+lint = [
+  "codespell",
+  "pre-commit",
+  "pysentry-rs",
+  # pysentry resolves transitive dependencies through uv; without it, it audits only the
+  # direct dependencies' lower bounds.
+  "uv",
+]
+typecheck = [
+  # What docs/examples/*.py imports, so pyright can check it.
+  "geopandas",
+  "matplotlib",
+  # The optional encoder that _json_serialize imports.
+  "msgspec>=0.20,<1",
+  "pyright",
+  "rioxarray",
+]
 
 [tool.hatch]
 version.source = "vcs"
 build.targets.wheel.packages = [
   "src/tiny_retriever",
 ]
+build.targets.sdist.include = [
+  "/AUTHORS.md",
+  "/CHANGELOG.md",
+  "/src/tiny_retriever",
+  "/tests",
+]
+# Reads repo tooling the sdist does not ship.
+build.targets.sdist.exclude = [
+  "/tests/test_release_config.py",
+]
 
 [tool.pixi.workspace]
 channels = [ "conda-forge" ]
-platforms = [ "linux-64", "osx-64", "osx-arm64", "win-64" ]
+platforms = [ "linux-64", { subdir = "osx-arm64", macos = "15.0" }, "win-64" ]
 
 [tool.pixi.pypi-dependencies]
 tiny_retriever = { path = ".", editable = true }
 
 [tool.pixi.tasks]
-# Usage: pixi r release v0.3.0
-release = { cmd = "git tag -a {{ version }} -m {{ version }} && git push && git push --tags", args = [
+# Tags only a commit already on origin/main. An optional notes file becomes the tag message.
+release = { cmd = "git fetch origin main && git merge-base --is-ancestor HEAD origin/main && git tag -a {{ version }} {% if notes %}-F {{ notes }}{% else %}-m {{ version }}{% endif %} && git push origin refs/tags/{{ version }}", args = [
   { arg = "version" },
+  { arg = "notes", default = "" },
 ] }
 
-[tool.pixi.feature.dev.dependencies]
-git-cliff = "*"
-libgdal-core = "*"
-
-# The newest macOS wheels of rasterio and pyproj target macOS 14 or 15.
-[tool.pixi.feature.dev.system-requirements]
-macos = "15.0"
-
 [tool.pixi.feature.dev.tasks]
-# Preview unreleased changes without writing to CHANGELOG.md
-changelog = "git cliff -c pyproject.toml --unreleased"
-# Update CHANGELOG.md with all unreleased commits
-changelog-update = "git cliff -c pyproject.toml -o CHANGELOG.md"
+# Preview the next release section from changes/ without writing anything
+changelog = "towncrier build --draft --version Unreleased"
+# Build the release section of CHANGELOG.md from changes/ and delete the fragments
+changelog-update = { cmd = "towncrier build --yes --version {{ version }}", args = [ { arg = "version" } ] }
+# Sync all percent-format .py scripts → paired .ipynb files
+nb-sync = "jupytext --sync docs/examples/*.py"
+# Execute all notebooks in-place (requires .ipynb to exist; run nb-sync first)
+nb-execute = "jupyter nbconvert --to notebook --execute --inplace docs/examples/*.ipynb"
+# Full workflow: sync .py → .ipynb, then execute - use before building docs or committing
+nb-run = { depends-on = [ "nb-sync", "nb-execute" ] }
+# Pair an existing .ipynb with a .py counterpart (one-time setup for imported notebooks)
+nb-pair = "jupytext --set-formats 'ipynb,py:percent' docs/examples/*.ipynb"
+# Strip all cell outputs from .ipynb files (keeps repo diff clean)
+nb-clear = "jupyter nbconvert --ClearOutputPreprocessor.enabled=True --to notebook --inplace docs/examples/*.ipynb"
 
 [tool.pixi.feature.docs.tasks]
-docs-build = "mkdocs build --strict"
-docs-serve = { cmd = "mkdocs serve", depends-on = [ "docs-build" ] }
-docs-deploy = "mike deploy --push --title latest latest"
-docs-release = "mike deploy --push --update-aliases $(git describe --tags --abbrev=0) stable"
+# Converts the notebooks with their saved outputs, so docs builds never call the servers.
+notebooks = "python scripts/convert_notebooks.py"
+docs = { cmd = "zensical build --clean --strict", depends-on = [ "notebooks" ] }
+docs-serve = { cmd = "zensical serve", depends-on = [ "notebooks" ] }
 
 [tool.pixi.feature.lint.tasks]
-lint = "pre-commit run --all-files"
+lint = "pre-commit run --all-files && python scripts/lint_untracked.py && python scripts/lock_sdists.py"
+# Resolves the runtime dependencies from PyPI, as a new install would, and checks them.
+audit = "pysentry-rs . --fail-on low --requirements-files scripts/audit-requirements.txt"
 pcupdate = "pre-commit autoupdate"
 spell = "codespell -w"
 
@@ -143,53 +169,53 @@ typecheck = "pyright"
 
 [tool.pixi.environments]
 dev = { features = [ "dev", "py315" ] }
-test312 = { features = [ "test", "json", "py312" ] }
-test315 = { features = [ "test", "json", "py315" ] }
-typecheck = { features = [ "typecheck", "json", "py315" ] }
-lint = { features = [ "lint", "py315" ], no-default-feature = true }
-docs = { features = [ "docs", "dev", "py315" ] }
+test312 = { features = [ "test", "py312" ] }
+test315 = { features = [ "test", "py315" ] }
+typecheck = { features = [ "typecheck", "py315" ] }
+# The audit resolves for this Python, so lint stays on the floor.
+lint = { features = [ "lint", "py312" ], no-default-feature = true }
+docs = { features = [ "docs", "py315" ], no-default-feature = true }
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
 exclude = [ ".pixi", "__pycache__" ]
 lint.select = [ "ALL" ]
+# Adopted from https://github.com/python-attrs/attrs/blob/main/pyproject.toml
 lint.ignore = [
-  "A001",     # shadowing is fine
-  "A002",     # shadowing is fine
-  "A003",     # shadowing is fine
-  "ANN",      # Mypy is better at this
+  "ANN",      # pyright is better at this
   "ARG",      # unused arguments are normal when implementing interfaces
   "ASYNC109", # timeouts go to aiohttp's ClientTimeout, which asyncio.timeout cannot replace
-  "C901",     # we're complex software
   "COM",      # ruff format takes care of our commas
-  "CPY001",   # no per-file copyright notices
-  "D",        # We prefer our own docstring style.
+  "CPY001",   # the LICENSE file carries the copyright notice
+  "D",        # we prefer our own docstring style
   "E501",     # leave line-length enforcement to ruff format
-  "ERA001",   # we need to keep around some notes
   "FBT",      # we don't hate bool args around here
-  "FIX",      # Yes, we want XXX as a marker.
+  "FIX",      # yes, we want XXX as a marker
   "ISC001",   # conflicts with ruff format
   "N",        # we need more naming freedom
-  "PD",       # we're not pandas
   "PLC0415",  # sometimes, imports have to live elsewhere
-  "PLR0912",  # we're complex software
   "PLR0913",  # yes, many arguments, but most have defaults
-  "PLR0915",  # we're complex software
   "PLR2004",  # numbers are sometimes fine
-  "PLW0603",  # sometimes we need globals
-  "S307",     # eval FTW
-  "SLF001",   # private members are accessed by friendly functions
-  "TC",       # TYPE_CHECKING blocks break autodocs
-  "TD",       # we don't follow other people's todo style
-  "TRY301",   # I'm sorry, but this makes not sense for us.
-  "UP006",    # replace Dict etc by dict etc later.
-  "UP031",    # format() is slow as molasses; % and f'' FTW.
-  "UP035",    # replace Dict etc by dict etc later.
+  "TC001",    # first-party typing-only imports are cheap, keep simple for docs
+  "TC003",    # stdlib typing-only imports are cheap, keep simple for docs
+  "TRY301",   # raising within try/except is fine for us
 ]
+lint.per-file-ignores.".agents/skills/*/*.py" = [ "INP001" ]
 lint.per-file-ignores."docs/*.py" = [
+  "A001",   # shadowing builtins like `license` is fine for file paths
   "INP001", # no need for init files in docs
 ]
+lint.per-file-ignores."docs/examples/*.{py,ipynb}" = [
+  # notebook-generated files
+  "B018",
+  "D100",
+  # we have commented-out code in notebook headers
+  "ERA001",
+  # notebooks print their results
+  "T201",
+]
+lint.per-file-ignores."scripts/*.py" = [ "INP001" ]
 lint.per-file-ignores."tests/*.py" = [
   "B015",    # pointless comparison in tests aren't pointless
   "B017",    # pytest.raises(Exception) is fine
@@ -198,9 +224,7 @@ lint.per-file-ignores."tests/*.py" = [
   "DTZ",     # datetime best practices don't matter in tests
   "EM",      # no need for exception msg hygiene in tests
   "INP001",  # no need for init files in tests
-  "PLE0309", # hash doesn't have to return anything in tests
   "PLR0124", # pointless comparison in tests aren't pointless
-  "PLW1641", # it's OK to rely object's __hash__
   "PT011",   # broad is fine
   "PT012",   # sometimes we need more than a single stmt
   "RUF012",  # we don't do ClassVar annotations in tests
@@ -208,6 +232,7 @@ lint.per-file-ignores."tests/*.py" = [
   "SIM201",  # sometimes we need to check `not ==`
   "SIM202",  # sometimes we need to check `not ==`
   "SIM300",  # Yoda rocks in asserts
+  "SLF001",  # private member access is fine in tests
   "TRY",     # exception best practices don't matter in tests
 ]
 lint.extend-safe-fixes = [
@@ -215,29 +240,48 @@ lint.extend-safe-fixes = [
   "E402",
   # break down assert
   "PT018",
-  # Move imports
-  "TC",
   # absolute imports
   "TID252",
 ]
 lint.isort.known-first-party = [ "tiny_retriever" ]
 lint.isort.required-imports = [ "from __future__ import annotations" ]
-lint.pydocstyle.convention = "numpy"
 
 [tool.codespell]
 ignore-words-list = "gage,gages"
 skip = "__pycache__,_build,.mypy_cache,.git,./htmlcov,.pixi,pixi.lock,**.ipynb"
 
+[tool.vulture]
+paths = [ "src", "tests" ]
+ignore_names = [
+  # pytest naming conventions.
+  "test_*",
+]
+ignore_decorators = [
+  "@property",
+  # pytest wires fixtures and parametrize arguments at collection time.
+  "@pytest.fixture",
+  "@pytest.mark.*",
+]
+# Pre-commit runs `vulture`; 80% keeps it to unused imports, arguments, and dead code.
+min_confidence = 80
+
 [tool.pyproject-fmt]
-expand_tables = [ "tool.git-cliff", "tool.pixi" ]
+expand_tables = [ "tool.pixi" ]
 
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
-include = [ "src" ]
-reportMissingSuperCall = false
+include = [ "docs/examples", "src" ]
+ignore = [
+  "tests/*.py",
+]
+# Third-party libs in scientific Python often lack complete stubs
+reportMissingTypeStubs = false
+reportUnknownArgumentType = false
+reportUnknownLambdaType = false
 reportUnknownMemberType = false
-reportUnnecessaryTypeIgnoreComment = true
+reportUnknownParameterType = false
+reportUnknownVariableType = false
 
 [tool.pytest]
 ini_options.testpaths = [
@@ -252,6 +296,10 @@ ini_options.addopts = [
   "--cov-report=xml",
   "--junitxml=junit.xml",
   "--durations=5",
+  "--basetemp=.pytest_tmp",
+  # Tests run on every core.
+  "-n",
+  "auto",
 ]
 ini_options.doctest_optionflags = "NORMALIZE_WHITESPACE IGNORE_EXCEPTION_DETAIL NUMBER"
 
@@ -268,91 +316,34 @@ report.omit = [
 report.exclude_lines = [
   "if sys.platform",
   "if TYPE_CHECKING:",
+  # Listing exclude_lines drops coverage's default pragma, so restate it.
+  "pragma: no cover",
 ]
 report.ignore_errors = true
 
-[tool.git-cliff.changelog]
-header = """
-# Changelog
-
-All notable changes to this project will be documented in this file.
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-"""
-body = """
-{%- macro remote_url() -%}
-  https://github.com/{{ remote.github.owner }}/{{ remote.github.repo }}
-{%- endmacro -%}
-
-{% if version -%}
-## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
-{% else -%}
-## [Unreleased]
-{% endif -%}
-
-{% for group, commits in commits | group_by(attribute="group") %}
-### {{ group }}
-{%- for commit in commits %}
-- {% if commit.scope %}**{{ commit.scope }}**: {% endif %}\
-{{ commit.message | split(pat="\\n") | first | upper_first | trim }}\
-{% if commit.breaking %} (**breaking**){% endif %}\
-{% if commit.remote.username %} by @{{ commit.remote.username }}{% endif %}\
-{% if commit.remote.pr_number %} in \
-[#{{ commit.remote.pr_number }}]({{ self::remote_url() }}/pull/{{ commit.remote.pr_number }})\
-{% endif %}
-{%- endfor %}
-{% endfor %}
-
-{%- if github.contributors | filter(attribute="is_first_time", value=true) | length != 0 %}
-### New Contributors
-{% for contributor in github.contributors | filter(attribute="is_first_time", value=true) %}
-- @{{ contributor.username }} made their first contribution\
-{% if contributor.pr_number %} in \
-[#{{ contributor.pr_number }}]({{ self::remote_url() }}/pull/{{ contributor.pr_number }})\
-{% endif %}
-{%- endfor %}
-{% endif %}\n
-"""
-footer = """
-{%- macro remote_url() -%}
-  https://github.com/{{ remote.github.owner }}/{{ remote.github.repo }}
-{%- endmacro -%}
-
-{% for release in releases -%}
-{% if release.version -%}
-{% if release.previous.version -%}
-[{{ release.version | trim_start_matches(pat="v") }}]: \
-{{ self::remote_url() }}/compare/{{ release.previous.version }}...{{ release.version }}
-{% endif -%}
-{% else -%}
-{% if release.previous.version -%}
-[unreleased]: {{ self::remote_url() }}/compare/{{ release.previous.version }}...HEAD
-{% endif -%}
-{% endif -%}
-{% endfor %}"""
-trim = true
-
-[tool.git-cliff.git]
-conventional_commits = true
-filter_unconventional = true
-split_commits = false
-commit_parsers = [
-  { message = "^feat", group = "Added" },
-  { message = "^fix", group = "Fixed" },
-  { message = "^perf", group = "Changed" },
-  { message = "^refactor", group = "Changed" },
-  { message = "^revert", group = "Fixed" },
-  { message = "^style", group = "Changed" },
-  { message = "^docs", skip = true },
-  { message = "^test", skip = true },
-  { message = "^chore", skip = true },
-  { message = "^ci", skip = true },
-  { message = "^build", skip = true },
-  { message = "\\[skip ci\\]", skip = true },
-  { message = "^Merge", skip = true },
+[tool.towncrier]
+directory = "changes"
+filename = "CHANGELOG.md"
+start_string = "<!-- towncrier release notes start -->\n"
+template = "changes/template.jinja"
+title_format = "## {version} ({project_date})"
+issue_format = "[#{issue}](https://github.com/cheginit/tiny-retriever/pull/{issue})"
+# The template is Markdown, so no reStructuredText underline goes under a title.
+underlines = [ "", "", "" ]
+wrap = false
+orphan_prefix = "+"
+type = [
+  { directory = "summary", name = "Summary", showcontent = true },
+  { directory = "feature", name = "New Features", showcontent = true },
+  { directory = "breaking", name = "Breaking Changes", showcontent = true },
+  { directory = "deprecation", name = "Deprecations", showcontent = true },
+  { directory = "bugfix", name = "Bug Fixes", showcontent = true },
+  { directory = "performance", name = "Performance", showcontent = true },
+  { directory = "doc", name = "Documentation", showcontent = true },
+  { directory = "internal", name = "Internal Changes", showcontent = true },
 ]
-protect_breaking_commits = true
-filter_commits = false
-tag_pattern = "v[0-9].*"
-topo_order = false
-sort_commits = "oldest"
+
+[tool.jupytext]
+formats = "ipynb,py:percent"
+notebook_metadata_filter = "kernelspec,jupytext"
+cell_metadata_filter = "-all"
