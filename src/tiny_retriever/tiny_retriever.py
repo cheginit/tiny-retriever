@@ -1465,49 +1465,23 @@ async def _batch_response(
     retries: int = MAX_RETRIES,
 ) -> list[Response]:
     """Execute multiple requests concurrently, returning ``Response`` objects."""
-    connector = TCPConnector(limit_per_host=limit_per_host, limit=MAX_CONCURRENT_CALLS, ssl=ssl)
+    no_kwargs: dict[str, Any] = {}
+    kwargs_list = [no_kwargs] * len(urls) if request_kwargs is None else request_kwargs
     slots = _host_slots(limit_per_host)
-    async with ClientSession(
-        connector=connector,
-        loop=_get_loop_handler().loop,
-        json_serialize=_json_serialize,
-        trust_env=True,
-        # NOTE: deliberately no raise_for_status — fetch_response surfaces
-        # all statuses to the caller.
-        fallback_charset_resolver=lambda r, _: r.charset or "latin1",
-    ) as session:
-        if request_kwargs is None:
-            tasks = [
-                asyncio.create_task(
-                    _fetch_response(
-                        session,
-                        method,
-                        url,
-                        response_handler,
-                        slots=slots,
-                        timeout=timeout,
-                        retries=retries,
-                    )
-                )
-                for url in urls
-            ]
-        else:
-            tasks = [
-                asyncio.create_task(
-                    _fetch_response(
-                        session,
-                        method,
-                        url,
-                        response_handler,
-                        slots=slots,
-                        timeout=timeout,
-                        retries=retries,
-                        **kwargs,
-                    )
-                )
-                for url, kwargs in zip(urls, request_kwargs, strict=False)
-            ]
-        return await asyncio.gather(*tasks)
+    async with _client_session(limit_per_host, ssl) as session:
+        return await _gather(
+            _fetch_response(
+                session,
+                method,
+                url,
+                response_handler,
+                slots=slots,
+                timeout=timeout,
+                retries=retries,
+                **kwargs,
+            )
+            for url, kwargs in zip(urls, kwargs_list, strict=True)
+        )
 
 
 def fetch_response(

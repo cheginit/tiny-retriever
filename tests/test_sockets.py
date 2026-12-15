@@ -68,6 +68,12 @@ class TestTransientErrors:
         assert server.hits["drop"] == 3
         assert fetch(server.url("drop"), "text", raise_status=False, retries=1) is None
 
+    def test_fetch_response_sends_each_attempt_once(self, server):
+        server.handlers["drop"] = _drop
+        with pytest.raises(ServiceError):
+            fetch_response(server.url("drop"), "text", retries=3)
+        assert server.hits["drop"] == 3
+
     def test_download_and_size_check_send_each_attempt_once(self, server, tmp_path):
         server.handlers["drop"] = _drop
         with pytest.raises(ServiceError, match=r"\(3 attempts failed\)"):
@@ -414,7 +420,28 @@ def test_failure_cancels_the_rest_of_the_batch(server, monkeypatch):
     assert asyncio.run_coroutine_threadsafe(running_tasks(), loop).result() == []
 
 
-def test_text_without_charset_is_utf8_then_latin1(server):
+def test_failure_cancels_the_rest_of_a_fetch_response_batch(server, monkeypatch):
+    async def busy(request):
+        await asyncio.sleep(0.2)
+        return web.Response(status=503)
+
+    async def long_backoff(*_args, **_kwargs):
+        await asyncio.sleep(0.5)
+
+    async def running_tasks():
+        return [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+
+    server.handlers.update(busy=busy, drop=_drop)
+    monkeypatch.setattr("tiny_retriever.tiny_retriever._backoff_sleep", long_backoff)
+    # The dropped request fails while the busy one waits out its backoff.
+    with pytest.raises(ServiceError):
+        fetch_response([server.url("busy"), server.url("drop")], "text", retries=2)
+    loop = _get_loop_handler().loop
+    assert asyncio.run_coroutine_threadsafe(running_tasks(), loop).result() == []
+
+
+@pytest.mark.parametrize("get", [_texts, _response_texts], ids=["fetch", "fetch_response"])
+def test_text_without_charset_is_utf8_then_latin1(server, get):
     async def utf8(request):
         return web.Response(body="café".encode(), content_type="text/plain")
 
@@ -422,7 +449,7 @@ def test_text_without_charset_is_utf8_then_latin1(server):
         return web.Response(body="café".encode("latin1"), content_type="text/plain")
 
     server.handlers.update(utf8=utf8, latin1=latin1)
-    assert fetch([server.url("utf8"), server.url("latin1")], "text") == ["café", "café"]
+    assert get([server.url("utf8"), server.url("latin1")]) == ["café", "café"]
 
 
 class TestPermanentErrors:
