@@ -1,6 +1,6 @@
 ---
 name: update-package
-description: Update this package's locked dependencies and pre-commit hooks, then land the change. `pixi update` refreshes pixi.lock, `pixi r pcupdate` moves the hook revisions, the full gate from AGENTS.md runs with the dependency audit and the network tests, findings the newer tools raise get fixed at their cause, and the change goes in through a PR merged once CI passes. Use when asked to update dependencies, refresh or bump the lock file, update the pre-commit hooks, or run /update-package.
+description: Update this package's locked dependencies and pre-commit hooks, then land the change. `pixi update` refreshes pixi.lock, `pixi r pcupdate` moves the hook revisions, the full gate from AGENTS.md runs with the dependency audit, findings the newer tools raise get fixed at their cause, and the change goes in through a PR merged once CI passes. Use when asked to update dependencies, refresh or bump the lock file, update the pre-commit hooks, or run /update-package.
 ---
 
 # Update dependencies and hooks
@@ -41,9 +41,9 @@ The script prints one Markdown row per change (package, before, after, environme
 the change count on stderr; a report with no changes prints `0 package changes`. A row
 with the same version on both sides is a build-string change. The hook log names each
 hook that moved (`updating v0.16.10 -> v0.17.1`). Mark the changes to the runtime
-dependencies, `[project] dependencies` in `pyproject.toml` (`httpx2`), since reviewers
-read those first. When neither `pixi.lock` nor `.pre-commit-config.yaml` changed, report
-that, delete the branch, and stop.
+dependencies, `[project] dependencies` in `pyproject.toml` (`aiohttp`, `aiofiles`,
+`multidict`, `yarl`), since reviewers read those first. When neither `pixi.lock` nor
+`.pre-commit-config.yaml` changed, report that, delete the branch, and stop.
 
 ## 3. Gate
 
@@ -60,9 +60,10 @@ pixi r lint && pixi r typecheck && pixi r -e test312 test && pixi r -e test315 t
 - The docs build and the audit belong here even with no change under `docs/`: a new
     zensical or mkdocstrings can break the build, and a new resolution can pull in an
     advisory.
-- When a runtime dependency moved, also run `pixi r -e test315 test-network`, following
-    the `live-api` skill. The offline tests mock the wire that `httpx2` drives, so they
-    cannot see a change in it.
+- When aiohttp moved, read the result of `tests/test_sockets.py` on its own: it drives
+    real sockets against the local server in `tests/conftest.py`, while the other tests
+    mock aiohttp with `aioresponses`, whose shim in `tests/conftest.py` may need the new
+    aiohttp's constructor arguments. The `aioresponses` mocks cannot see a change in it.
 
 ## 4. Fix what the new versions raise
 
@@ -90,8 +91,8 @@ Check each with `git show --stat HEAD` before making the next.
 
 Push the branch and open the PR from `.github/pull_request_template.md`: the runtime
 changes, the hook revisions, the full table in a collapsed `<details>` block, and the
-gate results, network tests and audit included. With no issue to close, say so on the
-body's first line in place of `Closes #`.
+gate results, audit included. With no issue to close, say so on the body's first line in
+place of `Closes #`.
 
 Wait for CI without a polling loop where your agent's environment forbids one; in a
 plain terminal, `gh pr checks <n> --watch --fail-fast` blocks until the checks finish.
@@ -117,6 +118,6 @@ branch. Report the PR, the merged commit, and the notable changes in a few lines
 ## Pre-flight before the merge
 
 Answer in writing: the branch holds only the update and its fixes; every gate step
-passed on the final tree, the docs build and the audit included; the network tests ran
-if a runtime dependency moved; no finding was silenced; the runtime changes are named in
-the PR; every required check passed and the PR is CLEAN.
+passed on the final tree, the docs build and the audit included; no finding was
+silenced; the runtime changes are named in the PR; every required check passed and the
+PR is CLEAN.
