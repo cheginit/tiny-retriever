@@ -900,7 +900,8 @@ def download(
         of at least ``chunk_size`` bytes, each retried on its own. A file the
         server will not send in ranges, or one smaller than two chunks, is
         downloaded as a single stream. The ranges share the host's
-        ``limit_per_host`` connections, so raise it too for more ranges at once.
+        ``limit_per_host`` connections, and more ranges than connections let
+        the fast connections take more of the file.
 
     Raises
     ------

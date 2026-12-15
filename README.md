@@ -95,11 +95,14 @@ publish a whole body.
 
 A large file on a server that answers HTTP range requests, such as Amazon S3, downloads
 faster as several byte ranges at once. The ranges stream into the same temporary file,
-each is retried on its own, and they share the host's `limit_per_host` connections:
+each is retried on its own, and they share the host's `limit_per_host` connections.
+Connections to one server can differ in speed several times over, so more ranges than
+connections let the fast ones take more of the file and keep a slow one from holding up
+the end:
 
 ```python
-# Up to 8 ranges of at least chunk_size bytes, 8 at a time
-terry.download(url, path, parts=8, limit_per_host=8)
+# 16 ranges of at least chunk_size bytes, 8 at a time
+terry.download(url, path, parts=16, limit_per_host=8)
 ```
 
 A file whose server ignores the range, gives no file size, or sends the whole file to a
