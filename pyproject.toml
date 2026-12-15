@@ -34,9 +34,9 @@ dynamic = [
 ]
 dependencies = [
   "aiofiles>=0.8",
-  "aiohttp>=3.8.6",
-  "multidict>=4.5",
-  "yarl>=1",
+  "aiohttp>=3.9",
+  "multidict>=6.0.5",
+  "yarl>=1.9.3",
 ]
 optional-dependencies.dev = [
   "aioresponses",
