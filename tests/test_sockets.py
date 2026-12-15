@@ -18,7 +18,7 @@ import aiofiles.threadpool
 import pytest
 from aiohttp import ServerFingerprintMismatch, web
 
-from tiny_retriever import check_downloads, download, fetch
+from tiny_retriever import check_downloads, download, fetch, fetch_response
 from tiny_retriever.exceptions import InputValueError, ServiceError
 from tiny_retriever.tiny_retriever import (
     _close_part,
@@ -135,15 +135,24 @@ def test_download_that_keeps_arriving_is_not_cut_off(server, tmp_path):
     assert fp.read_bytes() == b"xxxxxx"
 
 
+def _texts(urls, **kwargs):
+    return fetch(urls, "text", **kwargs)
+
+
+def _response_texts(urls, **kwargs):
+    return [r.data for r in fetch_response(urls, "text", **kwargs)]
+
+
 class TestQueuing:
-    def test_timeout_starts_once_a_host_slot_is_free(self, server):
+    @pytest.mark.parametrize("get", [_texts, _response_texts], ids=["fetch", "fetch_response"])
+    def test_timeout_starts_once_a_host_slot_is_free(self, server, get):
         async def slow(request):
             await asyncio.sleep(0.1)
             return web.Response(text="ok")
 
         server.handlers["slow"] = slow
         urls = [server.url("slow")] * 16
-        assert fetch(urls, "text", limit_per_host=2, timeout=0.5) == ["ok"] * 16
+        assert get(urls, limit_per_host=2, timeout=0.5) == ["ok"] * 16
 
     def test_zero_limit_per_host_means_no_limit(self, server):
         server.handlers["ok"] = _ok
