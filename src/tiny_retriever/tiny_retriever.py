@@ -496,7 +496,7 @@ async def _stream_range_once(
             response.status != 206
             or response.headers.get("Content-Range") != f"bytes {start}-{end}/{size}"
             # A server that ignores If-Range, or a weak ETag, still names the version sent.
-            or (etag is not None and response.headers.get("ETag", etag) != etag)
+            or (etag is not None and response.headers.get("ETag") != etag)
         ):
             raise _RangesRefused
         written = 0
