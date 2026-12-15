@@ -605,19 +605,25 @@ def _run_in_event_loop(coro: Coroutine[Any, Any, T]) -> T:
     """
     finished = Event()
 
-    async def run() -> T:
+    async def run() -> tuple[T | None, Exception | None]:
         try:
-            return await coro
+            return await coro, None
+        except Exception as ex:  # noqa: BLE001
+            # Handed over as is: on Python 3.12 the future would raise a copy of a TimeoutError.
+            return None, ex
         finally:
             finished.set()
 
     future = asyncio.run_coroutine_threadsafe(run(), _get_loop_handler().loop)
     try:
-        return future.result()
+        result, error = future.result()
     except BaseException:
         future.cancel()
         finished.wait(5)
         raise
+    if error is not None:
+        raise error
+    return cast("T", result)
 
 
 async def _gather(aws: Iterable[Awaitable[T]]) -> list[T]:
