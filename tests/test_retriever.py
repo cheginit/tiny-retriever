@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import tempfile
+from datetime import UTC
 from pathlib import Path
 
 import pytest
@@ -193,8 +195,8 @@ class TestFetchErrorHandling:
 
     def test_timeout_raises_service_error(self):
         with aioresponses() as m:
-            m.get("http://example.com/slow", exception=asyncio.TimeoutError())
-            m.get("http://example.com/slow", exception=asyncio.TimeoutError())
+            m.get("http://example.com/slow", exception=TimeoutError())
+            m.get("http://example.com/slow", exception=TimeoutError())
             with pytest.raises(ServiceError):
                 fetch("http://example.com/slow", "text", retries=1)
             assert fetch("http://example.com/slow", "text", raise_status=False, retries=1) is None
@@ -482,7 +484,6 @@ class TestDownloadRetry:
 
 class TestBackoffSleep:
     def test_backoff_sleeps_with_exponential_delay(self):
-        import asyncio
         from unittest.mock import AsyncMock, patch
 
         from tiny_retriever.tiny_retriever import _backoff_sleep
@@ -496,7 +497,6 @@ class TestBackoffSleep:
             assert 1.0 <= delay < 1.5
 
     def test_backoff_respects_maximum(self):
-        import asyncio
         from unittest.mock import AsyncMock, patch
 
         from tiny_retriever.tiny_retriever import _backoff_sleep
@@ -671,22 +671,29 @@ class TestUniqueFilename:
 
 
 class TestJsonSerialize:
-    def test_uses_orjson_when_available(self):
-        pytest.importorskip("orjson")
+    def test_uses_msgspec_when_available(self):
+        pytest.importorskip("msgspec")
         import tiny_retriever.tiny_retriever as mod
 
-        assert mod.HAS_ORJSON is True
-        result = mod._json_serialize({"key": "value"})
-        assert isinstance(result, str)
-        assert '"key"' in result
+        assert mod.HAS_MSGSPEC is True
+        # msgspec writes compact JSON, json.dumps puts a space after the colon.
+        assert mod._json_serialize({"key": "value"}) == '{"key":"value"}'
 
-    def test_falls_back_to_json_dumps_without_orjson(self, monkeypatch):
+    def test_falls_back_to_json_dumps_for_what_msgspec_rejects(self):
+        pytest.importorskip("msgspec")
         import tiny_retriever.tiny_retriever as mod
 
-        monkeypatch.setattr(mod, "HAS_ORJSON", False)
-        result = mod._json_serialize({"key": "value"})
-        assert isinstance(result, str)
-        assert '"key"' in result
+        class Name(str):
+            __slots__ = ()
+
+        body = {"name": Name("x"), True: 1}
+        assert mod._json_serialize(body) == json.dumps(body)
+
+    def test_falls_back_to_json_dumps_without_msgspec(self, monkeypatch):
+        import tiny_retriever.tiny_retriever as mod
+
+        monkeypatch.setattr(mod, "HAS_MSGSPEC", False)
+        assert mod._json_serialize({"key": "value"}) == '{"key": "value"}'
 
 
 def _settings_in_clean_env(**env_vars):
@@ -716,7 +723,6 @@ class TestRetryWindow:
     @staticmethod
     def _record_sleeps(monkeypatch):
         """Record the module's backoff sleeps without sleeping or touching asyncio itself."""
-        import asyncio
 
         from tiny_retriever import tiny_retriever as tr
 
@@ -1021,12 +1027,12 @@ class TestRetryAfterAndIsRetryable:
         assert _retry_after_seconds(headers={"Retry-After": "30"}) == 30.0
 
     def test_retry_after_seconds_http_date(self):
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, timedelta
         from email.utils import format_datetime
 
         from tiny_retriever.tiny_retriever import _retry_after_seconds
 
-        future = datetime.now(timezone.utc) + timedelta(seconds=120)
+        future = datetime.now(UTC) + timedelta(seconds=120)
         header_value = format_datetime(future, usegmt=True)
         result = _retry_after_seconds(headers={"Retry-After": header_value})
         assert result is not None
@@ -1045,7 +1051,6 @@ class TestRetryAfterAndIsRetryable:
         assert _retry_after_seconds(headers={"Retry-After": "not-a-number"}) is None
 
     def test_backoff_sleep_honors_retry_after(self):
-        import asyncio
         from unittest.mock import AsyncMock, patch
 
         from tiny_retriever.tiny_retriever import _backoff_sleep

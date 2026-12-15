@@ -19,7 +19,7 @@ import sys
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from functools import partial
 from inspect import signature
@@ -54,30 +54,35 @@ from yarl import URL
 
 from tiny_retriever.exceptions import InputTypeError, InputValueError, ServiceError
 
-HAS_ORJSON = importlib.util.find_spec("orjson") is not None
+HAS_MSGSPEC = importlib.util.find_spec("msgspec") is not None
 _logger = logging.getLogger(__name__)
 
 
 def _json_serialize(obj: Any) -> str:
-    """Serialize an object to a JSON string, using orjson when available."""
-    if HAS_ORJSON:
-        import orjson
+    """Serialize an object to a JSON string, using msgspec when available.
 
-        return orjson.dumps(obj).decode()
+    Whatever msgspec cannot encode, such as a ``str`` subclass or a ``None``
+    key, goes to ``json.dumps``.
+    """
+    if HAS_MSGSPEC:
+        import msgspec
+
+        with contextlib.suppress(TypeError):
+            return msgspec.json.encode(obj).decode()
     return json.dumps(obj)
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Iterator
+    from collections.abc import Awaitable, Callable, Coroutine, Generator
     from ssl import SSLContext
 
     from aiofiles.threadpool.binary import AsyncBufferedIOBase
     from aiohttp import ClientResponse
     from aiohttp.typedefs import StrOrURL
 
-    from tiny_retriever.tiny_retriever import RequestMethod, ResponseT, ReturnType
-
-    T = TypeVar("T")
+    ResponseT = TypeVar("ResponseT", str, bytes, dict[str, Any])
+    ReturnType = Literal["text", "json", "binary"]
+    RequestMethod = Literal["get", "post"]
 
 __all__ = [
     "Response",
@@ -166,7 +171,7 @@ class _LocalFileError(Exception):
 
 
 @contextlib.contextmanager
-def _local_file_ops() -> Iterator[None]:
+def _local_file_ops() -> Generator[None]:
     """Mark the errors raised inside as local, such as a TimeoutError of a network drive."""
     try:
         yield
@@ -230,7 +235,7 @@ def _retry_after_seconds(
         target = parsedate_to_datetime(raw)
     except (TypeError, ValueError):
         return None
-    return max((target - datetime.now(timezone.utc)).total_seconds(), 0.0)
+    return max((target - datetime.now(UTC)).total_seconds(), 0.0)
 
 
 async def _backoff_sleep(
@@ -289,7 +294,7 @@ async def _check_status(response: ClientResponse) -> None:
     cause: Exception | None = None
     try:
         excerpt = (await response.content.read(_EXCERPT_BYTES)).decode(errors="replace").strip()
-    except (ClientError, asyncio.TimeoutError) as err:
+    except (TimeoutError, ClientError) as err:
         # The status is known, so a body that fails to arrive only loses the excerpt.
         excerpt, cause = "", err
     if excerpt:
@@ -333,7 +338,7 @@ async def _replace(part: Path, filepath: Path) -> None:
     for delay in (0.05, 0.1, 0.2, 0.4):
         try:
             await aiofiles.os.replace(part, filepath)
-        except PermissionError:  # noqa: PERF203
+        except PermissionError:
             # Windows denies a replace while another replace or an open handle holds the target.
             if sys.platform != "win32":
                 raise
@@ -349,7 +354,7 @@ async def _wait_out(task: asyncio.Future[Any]) -> bool:
     while not task.done():
         try:
             await asyncio.wait([task])
-        except asyncio.CancelledError:  # noqa: PERF203
+        except asyncio.CancelledError:
             cancelled = True
     return cancelled
 
@@ -592,7 +597,7 @@ def _get_loop_handler() -> _AsyncLoopThread:
     return _AsyncLoopThread.get_instance()
 
 
-def _run_in_event_loop(coro: Coroutine[Any, Any, T]) -> T:
+def _run_in_event_loop[T](coro: Coroutine[Any, Any, T]) -> T:
     """Run a coroutine in the dedicated asyncio event loop.
 
     If the caller is interrupted, such as by Ctrl-C, the coroutine is cancelled
@@ -600,22 +605,28 @@ def _run_in_event_loop(coro: Coroutine[Any, Any, T]) -> T:
     """
     finished = Event()
 
-    async def run() -> T:
+    async def run() -> tuple[T | None, Exception | None]:
         try:
-            return await coro
+            return await coro, None
+        except Exception as ex:  # noqa: BLE001
+            # Handed over as is: on Python 3.12 the future would raise a copy of a TimeoutError.
+            return None, ex
         finally:
             finished.set()
 
     future = asyncio.run_coroutine_threadsafe(run(), _get_loop_handler().loop)
     try:
-        return future.result()
+        result, error = future.result()
     except BaseException:
         future.cancel()
         finished.wait(5)
         raise
+    if error is not None:
+        raise error
+    return cast("T", result)
 
 
-async def _gather(aws: Iterable[Awaitable[T]]) -> list[T]:
+async def _gather[T](aws: Iterable[Awaitable[T]]) -> list[T]:
     """Gather the results, cancelling and awaiting the rest once one fails.
 
     The rest then finish before their session closes.
@@ -638,7 +649,7 @@ def _host_slots(limit_per_host: int) -> defaultdict[str | None, asyncio.Semaphor
     return defaultdict(partial(asyncio.Semaphore, limit_per_host or MAX_CONCURRENT_CALLS))
 
 
-async def _with_retries(
+async def _with_retries[T](
     attempt: Callable[[], Awaitable[T]],
     url: StrOrURL,
     slots: defaultdict[str | None, asyncio.Semaphore],
