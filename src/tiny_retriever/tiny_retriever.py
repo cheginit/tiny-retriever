@@ -340,6 +340,15 @@ async def _replace(part: Path, filepath: Path) -> None:
     await aiofiles.os.replace(part, filepath)
 
 
+async def _publish(part: Path, filepath: Path) -> None:
+    """Move a complete ``part`` over ``filepath``."""
+    # The replaced file's permissions carry over, so a private file stays private;
+    # setuid, setgid, and sticky bits do not, since the new file has a new owner.
+    with contextlib.suppress(FileNotFoundError):
+        part.chmod((await aiofiles.os.stat(filepath)).st_mode & 0o777)  # noqa: ASYNC240
+    await _replace(part, filepath)
+
+
 async def _stream_file_once(
     session: ClientSession,
     url: StrOrURL,
@@ -388,11 +397,7 @@ async def _stream_file_once(
                 msg = f"Downloaded file size does not match expected size ({written} != {remote_size})"
                 raise ValueError(msg)
             with _local_file_ops():
-                # The replaced file's permissions carry over, so a private file stays private;
-                # setuid, setgid, and sticky bits do not, since the new file has a new owner.
-                with contextlib.suppress(FileNotFoundError):
-                    part.chmod((await aiofiles.os.stat(filepath)).st_mode & 0o777)
-                await _replace(part, filepath)
+                await _publish(part, filepath)
         finally:
             # Synchronous, so a second cancellation cannot skip it.
             with _local_file_ops():
