@@ -102,6 +102,7 @@ lint.ignore = [
   "ASYNC109", # timeouts go to aiohttp's ClientTimeout, which asyncio.timeout cannot replace
   "C901",     # we're complex software
   "COM",      # ruff format takes care of our commas
+  "CPY001",   # no per-file copyright notices
   "D",        # We prefer our own docstring style.
   "E501",     # leave line-length enforcement to ruff format
   "ERA001",   # we need to keep around some notes
